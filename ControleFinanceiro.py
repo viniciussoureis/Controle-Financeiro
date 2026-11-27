@@ -15,8 +15,10 @@ O que ele faz
     inclusive criada na hora para outra pessoa.
   • TROCAR PLANILHA: abre outra planilha no programa — ou cria várias planilhas novas de uma vez,
     zeradas, no modelo desta (mesmas abas, painéis e listas da Config, sem nenhum lançamento).
+    As planilhas que o programa conhece entram nos painéis de todas e viram destino no importador.
   • CALENDÁRIO: clique num dia e veja tudo o que a planilha tem nesse dia (só leitura).
-  • DASHBOARDS dentro do programa (mesmos números do Excel), por pessoa ou juntos.
+  • DASHBOARDS dentro do programa (mesmos números do Excel): “Esta planilha” (tudo junto, ou uma aba
+    de uma pessoa) e “Todas as planilhas” (todas as planilhas somadas, com a comparação entre elas).
   • SALVAR, BACKUP MANUAL (nunca apagado) e ABRIR NO EXCEL num clique.
   • Salva sozinho a cada 5 minutos e guarda os 20 últimos backups automáticos.
 """
@@ -44,7 +46,7 @@ import unicodedata
 import zipfile
 import zlib
 
-VERSAO = "5.9"
+VERSAO = "6.0"
 PASTA = os.path.dirname(os.path.abspath(__file__))
 NOME_PLANILHA = "Controle Financeiro.xlsx"
 ARQ_LOG = os.path.join(PASTA, "erro.log")
@@ -20536,6 +20538,113 @@ class Planilha:
 
 
 # ============================================================================
+#  VÁRIAS PLANILHAS JUNTAS — uma planilha só em memória, para os painéis de tudo
+# ============================================================================
+def rotulo_planilha(caminho):
+    """Nome curto de uma planilha, para aparecer nas telas: “Controle Financeiro Lilian.xlsx” → “Lilian”."""
+    base = os.path.splitext(os.path.basename(caminho or ""))[0]
+    curto = re.sub(r"^Controle\s+Financeiro\s*", "", base).strip()
+    return curto or base or "planilha"
+
+
+class Alvo:
+    """Um destino de lançamentos: uma pessoa desta planilha, ou de outra (outro arquivo Excel)."""
+
+    def __init__(self, caminho, pessoa, aqui):
+        self.caminho, self.pessoa, self.aqui = caminho, pessoa, aqui
+
+    @property
+    def chave(self):
+        return f"{'.' if self.aqui else os.path.normcase(self.caminho)}|{self.pessoa}"
+
+    @property
+    def arquivo(self):
+        return os.path.basename(self.caminho or "")
+
+    def aba(self, janela):
+        return f"{janela} {self.pessoa}"
+
+    def rotulo(self, janela):
+        return self.aba(janela) if self.aqui else f"⧉ {self.aba(janela)}"
+
+    def onde(self):
+        return "nesta planilha" if self.aqui else f"na planilha “{self.arquivo}”"
+
+    def __eq__(self, o):
+        return isinstance(o, Alvo) and o.chave == self.chave
+
+    def __hash__(self):
+        return hash(self.chave)
+
+
+def planilha_unida(planilhas):
+    """Uma planilha só, em memória, com os lançamentos de TODAS as planilhas — é dela que saem os
+    painéis de “todas as planilhas”. Nada é gravado em lugar nenhum: isto só soma o que já existe.
+
+    Pessoas com o mesmo nome em arquivos diferentes ganham o nome do arquivo entre parênteses."""
+    u = Planilha()
+    u.cfg = {k: [] for k in CONFIG_COLS}
+    u.cfg["freq"] = []
+    u.origem = {}                 # nome na união -> (caminho, pessoa de lá)
+    u.caminho = ""
+    metas = collections.defaultdict(float)
+    for plan in planilhas:
+        if plan is None:
+            continue
+        for chave in list(CONFIG_COLS) + ["freq"]:
+            for item in plan.cfg.get(chave, []):
+                if chave != "pessoas" and item not in u.cfg[chave]:
+                    u.cfg[chave].append(item)
+        for pessoa in plan.pessoas:
+            rot, k = pessoa, 2
+            while rot in u.lanc:
+                rot = f"{pessoa} ({rotulo_planilha(plan.caminho)})" if k == 2 else \
+                      f"{pessoa} ({rotulo_planilha(plan.caminho)} {k})"
+                k += 1
+            u.origem[rot] = (plan.caminho, pessoa)
+            u.lanc[rot] = []
+            for r in plan.lanc.get(pessoa, []):
+                c = r.copia()
+                c.pessoa = rot
+                u.lanc[rot].append(c)
+            for lista, destino in ((plan.parc, u.parc), (plan.fixos, u.fixos), (plan.limites, u.limites)):
+                for reg in lista:
+                    if reg.get("pessoa") == pessoa:
+                        novo = dict(reg)
+                        novo["pessoa"] = rot
+                        destino.append(novo)
+        for cat, meta in (plan.orc_metas or {}).items():
+            metas[cat] += meta or 0
+        u.ano_base = max(u.ano_base, plan.ano_base) if u.pessoas or u.lanc else plan.ano_base
+    u.pessoas = list(u.lanc)
+    u.cfg["pessoas"] = list(u.pessoas)
+    u.orc_metas = dict(metas)
+    primeira = next((p for p in planilhas if p is not None), None)
+    if primeira is not None:
+        u.orc_mes, u.orc_pessoa = primeira.orc_mes, primeira.orc_pessoa
+        u.limite_corte = primeira.limite_corte
+        u.ano_base = max([p.ano_base for p in planilhas if p is not None] or [u.ano_base])
+    u.sujo = False
+    return u
+
+
+def resumo_por_planilha(uniao, P):
+    """Uma linha por planilha, somando as pessoas dela: para a comparação entre as planilhas."""
+    por = collections.OrderedDict()
+    for rot in uniao.pessoas:
+        caminho = (uniao.origem.get(rot) or ("", rot))[0]
+        d = por.setdefault(caminho, Obj(caminho=caminho, pessoas=[], receitas=0.0, despesas=0.0, saldo=0.0, n=0))
+        d.pessoas.append(rot)
+        x = P.por_pessoa.get(rot)
+        if x:
+            d.receitas += x.tr
+            d.despesas += x.td
+            d.saldo += x.ts
+            d.n += x.n
+    return list(por.values())
+
+
+# ============================================================================
 #  PAINÉIS DO EXCEL — abas de dashboard geradas pelo programa
 #
 #  Um painel por janela de cada pessoa (Painel Cartão X, Painel Conta X) e um
@@ -24495,12 +24604,31 @@ class TelaDashboard(Tela):
         barra.pack(fill="x")
         dentro = tk.Frame(barra, bg=C_PAINEL)
         dentro.pack(fill="x", padx=14, pady=8)
-        tk.Label(dentro, text="PAINEL:", bg=C_PAINEL, fg=C_TEXTO2,
+        linha_modo = tk.Frame(dentro, bg=C_PAINEL)
+        linha_modo.pack(fill="x", pady=(0, 6))
+        tk.Label(linha_modo, text="MOSTRAR:", bg=C_PAINEL, fg=C_TEXTO2,
+                 font=(Tema.fam, 9, "bold")).pack(side="left", padx=(0, 8))
+        self.modo = "esta"                      # "esta" = só a planilha aberta; "todas" = todas juntas
+        self.aba_esta = AbaExcel(linha_modo, "Esta planilha", C_MARINHO, ativa=True,
+                                 comando=lambda: self._trocar_modo("esta"))
+        self.aba_esta.pack(side="left", padx=(0, 5))
+        self.aba_todas = AbaExcel(linha_modo, "🌐 Todas as planilhas", C_AZUL,
+                                  comando=lambda: self._trocar_modo("todas"))
+        self.aba_todas.pack(side="left")
+        self.bt_incluir = ttk.Button(linha_modo, text="➕ Incluir outra planilha…", command=self._incluir)
+        self.bt_incluir.pack(side="left", padx=(12, 0))
+        self.lb_quais = tk.Label(linha_modo, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8),
+                                 anchor="w", justify="left")
+        self.lb_quais.pack(side="left", padx=(10, 0))
+        linha_guias = tk.Frame(dentro, bg=C_PAINEL)
+        linha_guias.pack(fill="x")
+        tk.Label(linha_guias, text="PAINEL:", bg=C_PAINEL, fg=C_TEXTO2,
                  font=(Tema.fam, 9, "bold")).pack(side="left", padx=(0, 8), anchor="n")
-        self.guias = Quebra(dentro, fundo=C_PAINEL, esp=5)
+        self.guias = Quebra(linha_guias, fundo=C_PAINEL, esp=5)
         self.guias.pack(fill="x")
         self.abas_painel = {}
         self.filtro = None                      # None = tudo junto; senão (pessoa, janela)
+        self._uniao = None
         self.rol = Rolavel(self)
         self.rol.pack(fill="both", expand=True)
         c = self.rol.corpo
@@ -24568,16 +24696,111 @@ class TelaDashboard(Tela):
         cg.pack(side="left", fill="both", expand=True)
         self.g_rec = Grafico(cg.corpo(), altura=250)
         self.g_rec.pack(fill="x")
+        self.lin5 = tk.Frame(c, bg=C_FUNDO)      # só aparece no painel de todas as planilhas
+        self.cart_comp = Cartao(self.lin5, "Cada planilha no ano")
+        self.cart_comp.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self.tb_comp = Tabela(self.cart_comp.corpo(),
+                              [("planilha", "Planilha  (★ = a aberta aqui)", 250, "w"),
+                               ("pessoas", "Pessoas", 160, "w"),
+                               ("n", "Lançamentos", 90, "center"), ("rec", "Receitas", 110, "e"),
+                               ("des", "Despesas", 110, "e"), ("sal", "Saldo", 110, "e")], altura=6)
+        self.tb_comp.pack(fill="x")
+        self.tb_comp.tv.bind("<Double-1>", self._clique_planilha)
+        tk.Label(self.cart_comp.corpo(), text="Dois cliques numa planilha para abri-la no programa ou tirá-la "
+                                              "da conta.", bg=C_PAINEL, fg=C_TEXTO2,
+                 font=(Tema.fam, 8), anchor="w").pack(fill="x", pady=(4, 0))
+        ch = Cartao(self.lin5, "Despesas por planilha")
+        ch.pack(side="left", fill="both", expand=True)
+        self.g_comp = Grafico(ch.corpo(), altura=200)
+        self.g_comp.pack(fill="x")
+
+    # ------------------------------------------------------------ modos e planilhas
+    def _trocar_modo(self, modo):
+        if modo == self.modo:
+            return
+        self.modo = modo
+        self.filtro = None
+        self._uniao = None
+        self.abas_painel = {}
+        self.atualizar()
+        self.rol.topo()
+
+    def _incluir(self):
+        """Põe mais uma planilha na conta (um arquivo Excel que o programa ainda não conhece)."""
+        c = filedialog.askopenfilename(title="Qual planilha entra na conta?", initialdir=self.app.pasta_base,
+                                       filetypes=[("Planilha do Excel", "*.xlsx")])
+        if not c:
+            return
+        if mesmo_arquivo(c, self.plan.caminho):
+            aviso("Essa é a planilha que já está aberta aqui — ela já entra na conta.")
+            return
+        try:
+            pessoas = pessoas_do_excel(c)
+        except ValueError as e:
+            erro(str(e))
+            return
+        self.app.lembrar_outro_excel(os.path.normpath(c), pessoas)
+        self.app.esquecer_carregada(c)
+        self._uniao = None
+        self.abas_painel = {}
+        self._trocar_modo("todas") if self.modo != "todas" else self.atualizar()
+        aviso(f"Pronto: “{os.path.basename(c)}” ({', '.join(pessoas)}) agora entra nos painéis de todas as "
+              "planilhas, e também aparece na tela Importar como destino.")
+
+    def _clique_planilha(self, ev=None):
+        sel = self.tb_comp.tv.selection()
+        if not sel:
+            return
+        caminho = self.tb_comp._dados.get(sel[0])
+        if not caminho or mesmo_arquivo(caminho, self.plan.caminho):
+            return
+        r = messagebox.askyesnocancel("Planilha", f"“{os.path.basename(caminho)}”\n\n"
+                                                  "Sim = abrir esta planilha no programa.\n"
+                                                  "Não = tirá-la da conta (o arquivo não é apagado).\n"
+                                                  "Cancelar = não fazer nada.")
+        if r is None:
+            return
+        if r:
+            self.app._passar_a_usar(caminho)
+        else:
+            self._tirar(caminho)
+
+    def _tirar(self, caminho):
+        if not confirmar(f"Tirar “{os.path.basename(caminho)}” da conta?\n\n"
+                         "O arquivo não é apagado: ele só deixa de entrar nos painéis de todas as planilhas "
+                         "e some da lista de destinos da tela Importar."):
+            return
+        self.app.cfg_app["outros_excel"] = [d for d in self.app.cfg_app.get("outros_excel", [])
+                                            if not mesmo_arquivo(d.get("caminho", ""), caminho)]
+        gravar_json(ARQ_CFG, self.app.cfg_app)
+        self.app.esquecer_carregada(caminho)
+        self._uniao = None
+        self.abas_painel = {}
+        self.atualizar()
+
+    def uniao(self):
+        """A soma de todas as planilhas. É refeita a cada atualização da tela, para nunca mostrar
+        número velho; ler os arquivos de novo só acontece quando algum deles muda no disco."""
+        if self._uniao is None:
+            self._uniao = self.app.uniao()
+        return self._uniao
 
     def _montar_guias(self):
-        chaves = [None] + [(p, j) for p in self.plan.pessoas for j in JANELAS]
+        if self.modo == "todas":
+            chaves = [None] + [(p, None) for p in self.uniao().pessoas]
+        else:
+            chaves = [None] + [(p, j) for p in self.plan.pessoas for j in JANELAS]
         if list(self.abas_painel) == [self._chave(k) for k in chaves]:
             return
         self.guias.limpar()
         self.abas_painel = {}
         for k in chaves:
             if k is None:
-                rot, cor = "★  Tudo junto", C_MARINHO
+                rot = "★  Tudo junto" if self.modo == "esta" else "★  Todas, somadas"
+                cor = C_MARINHO if self.modo == "esta" else C_AZUL
+            elif k[1] is None:
+                p = k[0]
+                rot, cor = f"👤 {p}", cor_pessoa(self.uniao(), p)
             else:
                 p, j = k
                 rot = f"{_curto_janela(j)} · {p}"
@@ -24601,19 +24824,34 @@ class TelaDashboard(Tela):
             aba.definir(ch == atual)
 
     def _painel(self):
-        """Os números do painel escolhido: tudo junto, ou só uma janela de uma pessoa."""
+        """Os números do painel escolhido: tudo junto, uma pessoa, uma janela, ou todas as planilhas."""
+        if self.modo == "todas":
+            u = self.uniao()
+            n = len({(u.origem.get(p) or ("", ""))[0] for p in u.pessoas})
+            if self.filtro is None or self.filtro[0] not in u.pessoas:
+                self.filtro = None
+                return (calcular(u, self.app.ano()),
+                        f"Todas as planilhas somadas — {n} planilha(s), {len(u.pessoas)} pessoa(s).")
+            pessoa = self.filtro[0]
+            caminho = (u.origem.get(pessoa) or ("", ""))[0]
+            onde = os.path.basename(caminho) or "esta planilha"
+            return (calcular(u, self.app.ano(), [pessoa]), f"Só {pessoa} — as duas abas, na planilha “{onde}”.")
         if self.filtro is None or self.filtro[0] not in self.plan.pessoas:
             self.filtro = None
-            return self.app.P, "Tudo junto — todas as pessoas e as duas janelas, somadas."
+            return self.app.P, "Tudo junto — todas as pessoas e as duas janelas desta planilha, somadas."
         pessoa, janela = self.filtro
         return (calcular(self.plan, self.app.ano(), [pessoa], janela=janela),
-                f"Só a aba “{janela} {pessoa}” da planilha.")
+                f"Só a aba “{janela} {pessoa}” desta planilha.")
 
     def atualizar(self):
+        self._uniao = None                       # os números são refeitos do zero a cada atualização
+        self.aba_esta.definir(self.modo == "esta")
+        self.aba_todas.definir(self.modo == "todas")
         self._montar_guias()
         P, legenda = self._painel()
         self.lb_painel.configure(text=legenda)
         self._pintar_guias()
+        self._mostrar_planilhas(P)
         k = P.k
         for w in self.caixa_alertas.winfo_children():
             w.destroy()
@@ -24662,6 +24900,30 @@ class TelaDashboard(Tela):
         self.g_estab.barras_h([(e.nome, e.total) for e in P.estabelecimentos], cor=C_MARINHO2)
         self.g_rec.barras_h(P.cat_receita, cor=C_VERDE)
         self.rol.topo()
+
+    def _mostrar_planilhas(self, P):
+        """A linha que diz quais planilhas entram na conta e, no modo “todas”, a comparação entre elas."""
+        outras = self.app.outros_excel()
+        if self.modo != "todas":
+            quantas = len(outras)
+            self.lb_quais.configure(
+                text=(f"o programa conhece mais {quantas} planilha(s) — clique em “🌐 Todas as planilhas”"
+                      if quantas else "ainda não há outras planilhas na conta"))
+            self.lin5.pack_forget()
+            return
+        u = self.uniao()
+        linhas = resumo_por_planilha(u, calcular(u, self.app.ano()) if self.filtro else P)   # soma de todas
+        nomes = [os.path.basename(x.caminho) or "esta planilha" for x in linhas]
+        self.lb_quais.configure(text="na conta: " + ("  ·  ".join(nomes) if nomes else "—"))
+        self.tb_comp.limpar()
+        for x in linhas:
+            aqui = mesmo_arquivo(x.caminho, self.plan.caminho)
+            nome = ("★ " if aqui else "") + (os.path.basename(x.caminho) or "esta planilha")
+            self.tb_comp.inserir((nome, ", ".join(x.pessoas), x.n, moeda(x.receitas), moeda(x.despesas),
+                                  moeda(x.saldo)), dado=x.caminho)
+        self.g_comp.barras_h([(", ".join(x.pessoas) or rotulo_planilha(x.caminho), x.despesas) for x in linhas],
+                             cor=C_VERMELHO)
+        self.lin5.pack(fill="x", pady=(10, 0))
 
 
 # ============================================================================ Lançamentos
@@ -25180,7 +25442,8 @@ class BlocoImport(tk.Frame):
         self.tela, self.tipo, self.cor = tela, tipo, cor
         self.janela = JAN_CARTAO if tipo == "fatura" else JAN_CONTA
         self.arquivos = []                     # [(ArquivoLido, [Propostas])]
-        self.abas_destino = {}                 # nome da pessoa -> guia desenhada
+        self.abas_destino = {}                 # chave do alvo -> guia desenhada
+        self.alvos = {}                        # chave do alvo -> Alvo (pessoa desta ou de outra planilha)
         cx = Cartao(self, "", pad=14)
         cx.pack(fill="both", expand=True, padx=16, pady=(8, 4))
         c = cx.corpo()
@@ -25209,8 +25472,10 @@ class BlocoImport(tk.Frame):
         dentro.pack(fill="x", padx=10, pady=8)
         linha1 = tk.Frame(dentro, bg="#F4F7FB")
         linha1.pack(fill="x")
-        tk.Label(linha1, text="📄  VAI ENTRAR NESTA GUIA DA PLANILHA:", bg="#F4F7FB", fg=C_TEXTO2,
+        tk.Label(linha1, text="📄  VAI ENTRAR NESTA GUIA:", bg="#F4F7FB", fg=C_TEXTO2,
                  font=(Tema.fam, 9, "bold")).pack(side="left")
+        tk.Label(linha1, text="(⧉ = planilha separada, outro arquivo)", bg="#F4F7FB", fg=C_TEXTO2,
+                 font=(Tema.fam, 8)).pack(side="left", padx=(6, 0))
         self.lb_destino = tk.Label(linha1, text="", bg="#F4F7FB", fg=C_TEXTO2, font=(Tema.fam, 8))
         self.lb_destino.pack(side="right")
         self.guias = Quebra(dentro, fundo="#F4F7FB", esp=5)
@@ -25258,43 +25523,65 @@ class BlocoImport(tk.Frame):
 
     # ---------------------------------------------------------------- destino (guia da planilha)
     def _montar_guias(self):
-        """Uma guia clicável por pessoa, igualzinha às do rodapé do Excel."""
-        plan = self.tela.plan
-        if list(self.abas_destino) == list(plan.pessoas):
+        """Uma guia clicável por destino: as pessoas desta planilha e as das outras que o programa conhece."""
+        alvos = self.tela.app.alvos()
+        if list(self.abas_destino) == [a.chave for a in alvos]:
             return
         self.guias.limpar()
         self.abas_destino = {}
-        for i, nome in enumerate(plan.pessoas):
+        self.alvos = {a.chave: a for a in alvos}
+        for i, a in enumerate(alvos):
             cor = CORES_PESSOAS[i % len(CORES_PESSOAS)]
-            aba = AbaExcel(self.guias, f"{self.janela} {nome}", cor,
-                           comando=lambda n=nome: self.definir_pessoa(n))
+            aba = AbaExcel(self.guias, a.rotulo(self.janela), cor, comando=lambda c=a.chave: self.definir_alvo(c))
             self.guias.adicionar(aba)
-            self.abas_destino[nome] = aba
+            self.abas_destino[a.chave] = aba
 
-    def definir_pessoa(self, nome, reclassificar=True):
-        if not nome or nome == self.v_pessoa.get():
+    def alvo(self):
+        return self.alvos.get(self.v_pessoa.get())
+
+    def plan_alvo(self):
+        """A planilha para onde este lote vai (é dela que saem as listas e o aprendizado)."""
+        a = self.alvo()
+        if a is None or a.aqui:
+            return self.tela.plan
+        return self.tela.app.planilha_de(a.caminho) or self.tela.plan
+
+    def definir_alvo(self, chave, reclassificar=True):
+        if not chave or chave not in self.alvos or chave == self.v_pessoa.get():
             self._pintar_guias()
             return
-        self.v_pessoa.set(nome)
-        self._pintar_guias()
+        self.v_pessoa.set(chave)
+        self.preparar()
         if reclassificar:
             self._reclassificar()
 
+    def definir_pessoa(self, nome, reclassificar=True):
+        """Escolhe o destino pelo nome da pessoa (desta planilha)."""
+        for chave, a in self.alvos.items():
+            if a.aqui and a.pessoa == nome:
+                self.definir_alvo(chave, reclassificar)
+                return
+
     def _pintar_guias(self):
         escolhida = self.v_pessoa.get()
-        for nome, aba in self.abas_destino.items():
-            aba.definir(nome == escolhida)
-        n = len(self.tela.plan.da_janela(escolhida, self.janela)) if escolhida else 0
-        self.lb_destino.configure(text=f"a aba “{self.janela} {escolhida}” já tem {n} lançamento(s)"
-                                  if escolhida else "")
+        for chave, aba in self.abas_destino.items():
+            aba.definir(chave == escolhida)
+        a = self.alvo()
+        if a is None:
+            self.lb_destino.configure(text="")
+            return
+        plan = self.plan_alvo()
+        n = len(plan.da_janela(a.pessoa, self.janela)) if a.pessoa in plan.lanc else 0
+        extra = "" if a.aqui else f"  ·  ⧉ {a.onde()}"
+        self.lb_destino.configure(text=f"a aba “{a.aba(self.janela)}” já tem {n} lançamento(s){extra}")
 
     # ---------------------------------------------------------------- listas
     def preparar(self):
-        plan = self.tela.plan
         self._montar_guias()
-        if self.v_pessoa.get() not in plan.pessoas:
-            self.v_pessoa.set(plan.pessoas[0] if plan.pessoas else "")
+        if self.v_pessoa.get() not in self.alvos:
+            self.v_pessoa.set(next(iter(self.alvos), ""))
         self._pintar_guias()
+        plan = self.plan_alvo()
         if self.tipo == "fatura":
             contas = plan.cartoes() or plan.listas("contas")
             padrao = contas[0] if contas else ""
@@ -25324,22 +25611,26 @@ class BlocoImport(tk.Frame):
             self.arquivos.append((a, self._classificar(a)))
         self.mostrar()
 
-    def _sugerir_pessoa(self, a):
-        """Se o nome do titular no arquivo for o de uma das pessoas, já aponta a guia certa."""
-        titular = sem_acento(a.titular or "")
+    def _sugerir_pessoa(self, arq):
+        """Se o nome do titular no arquivo for o de uma das pessoas (de qualquer planilha), aponta a guia certa."""
+        titular = sem_acento(arq.titular or "")
         if not titular:
             return
-        for nome in self.tela.plan.pessoas:
-            n = sem_acento(nome)
+        for chave, a in self.alvos.items():
+            n = sem_acento(a.pessoa)
             if n and (n in titular.split() or titular.startswith(n + " ") or n == titular):
-                self.definir_pessoa(nome, reclassificar=False)
+                self.definir_alvo(chave, reclassificar=False)
                 return
 
-    def _classificar(self, a):
-        plan = self.tela.plan
+    def _classificar(self, arq):
+        a = self.alvo()
+        plan, pessoa = self.plan_alvo(), (a.pessoa if a else "")
+        if pessoa not in plan.lanc:
+            plan = self.tela.plan
+            pessoa = pessoa if pessoa in plan.lanc else (plan.pessoas[0] if plan.pessoas else "")
         if self.tipo == "fatura":
-            return classificar(a, plan, self.v_pessoa.get(), self.v_conta.get())
-        return classificar(a, plan, self.v_pessoa.get(), None, conta_base=self.v_conta.get())
+            return classificar(arq, plan, pessoa, self.v_conta.get())
+        return classificar(arq, plan, pessoa, None, conta_base=self.v_conta.get())
 
     def _reclassificar(self):
         if self.arquivos:
@@ -25448,9 +25739,10 @@ class BlocoImport(tk.Frame):
         p = self.tb._dados.get(iid[0])
         if p is None:
             return
-        falso = Lanc(self.v_pessoa.get(), p.data, p.desc, p.parcela, p.tipo, p.cat, p.valor, p.conta, p.status,
-                     p.get("link", ""))
-        d = FormLancamento(self, self.tela.app, self.v_pessoa.get(), falso)
+        a = self.alvo()
+        quem = a.pessoa if a else ""
+        falso = Lanc(quem, p.data, p.desc, p.parcela, p.tipo, p.cat, p.valor, p.conta, p.status, p.get("link", ""))
+        d = FormLancamento(self, self.tela.app, quem, falso)
         self.wait_window(d)
         if d.resultado:
             for k in ("data", "desc", "parcela", "tipo", "cat", "valor", "conta", "status", "link"):
@@ -25572,27 +25864,24 @@ OPC_ABRIR_EXCEL = "📂 Escolher outro Excel…"
 
 
 class DialogoDestino(Dialogo):
-    """Última conferência antes de gravar: em qual guia — desta planilha ou de outro Excel — cada lote entra."""
+    """Última conferência antes de gravar: em qual guia — desta planilha ou de outra — cada lote entra."""
 
     def __init__(self, master, app, itens):
-        self.app, self.plan_, self.itens = app, app.plan, itens          # itens = [(bloco, rótulo, n_marcados)]
+        self.app, self.plan_, self.itens = app, app.plan, itens          # itens = [(bloco, rótulo, n)]
         self.escolhas, self.ultimo, self.combos = {}, {}, {}
-        self.alvos = collections.OrderedDict()   # rótulo -> ("este", pessoa) | ("outro", caminho, pessoa)
-        for p in self.plan_.pessoas:
-            self.alvos[p] = ("este", p)
-        for caminho, pessoas in app.outros_excel():
-            for pe in pessoas:
-                self.alvos[self._rot(caminho, pe)] = ("outro", caminho, pe)
-        super().__init__(master, "Onde vou gravar?", largura=700)
+        self.alvos = collections.OrderedDict()                           # rótulo na lista -> Alvo
+        for a in app.alvos():
+            self.alvos[self._rot(a)] = a
+        super().__init__(master, "Onde vou gravar?", largura=720)
         g = self.corpo
         tk.Label(g, text="Confira o destino antes de gravar", bg=C_FUNDO, fg=C_TEXTO,
                  font=(Tema.fam, 13, "bold"), anchor="w").pack(fill="x")
         tk.Label(g, text="Cada lote entra na aba de lançamentos da pessoa escolhida. Nada sai do lugar: "
                          "as linhas novas vão para as primeiras linhas livres.\n"
-                         "Para mandar para uma planilha SEPARADA (outro arquivo Excel), escolha na lista "
-                         f"“{OPC_NOVO_EXCEL}” ou “{OPC_ABRIR_EXCEL}”.",
+                         "A lista traz as pessoas desta planilha e as das outras planilhas que o programa "
+                         f"conhece. Para uma planilha que ainda não existe, escolha “{OPC_NOVO_EXCEL}”.",
                  bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w", justify="left",
-                 wraplength=660).pack(fill="x", pady=(2, 10))
+                 wraplength=680).pack(fill="x", pady=(2, 10))
         self.previas = []
         for bloco, rotulo, n in self.itens:
             cx = Cartao(g, "", pad=12)
@@ -25609,10 +25898,12 @@ class DialogoDestino(Dialogo):
             baixo = tk.Frame(c, bg=C_PAINEL)
             baixo.pack(fill="x", pady=(8, 0))
             tk.Label(baixo, text="entra na guia", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P).pack(side="left")
-            v = tk.StringVar(value=bloco.v_pessoa.get())
-            cb = ttk.Combobox(baixo, textvariable=v, values=self._valores(), state="readonly", width=40)
+            atual = bloco.alvo()
+            inicial = self._rot(atual) if atual and self._rot(atual) in self.alvos else next(iter(self.alvos), "")
+            v = tk.StringVar(value=inicial)
+            cb = ttk.Combobox(baixo, textvariable=v, values=self._valores(), state="readonly", width=42)
             cb.pack(side="left", padx=8)
-            previa = AbaExcel(baixo, f"{bloco.janela} {v.get()}", bloco.cor, ativa=True, fundo=C_PAINEL)
+            previa = AbaExcel(baixo, "", bloco.cor, ativa=True, fundo=C_PAINEL)
             previa.pack(side="left", padx=(4, 0))
             lb = tk.Label(c, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8), anchor="w", justify="left")
             lb.pack(fill="x", pady=(6, 0))
@@ -25624,11 +25915,27 @@ class DialogoDestino(Dialogo):
             self._atualizar(bloco)
 
     @staticmethod
-    def _rot(caminho, pessoa):
-        return f"{pessoa}  ·  outro Excel: {os.path.basename(caminho)}"
+    def _rot(a):
+        return a.pessoa if a.aqui else f"{a.pessoa}  ·  {a.arquivo}"
 
     def _valores(self):
         return list(self.alvos) + [OPC_NOVO_EXCEL, OPC_ABRIR_EXCEL]
+
+    def _juntar(self, caminho, pessoas, escolher_em=None):
+        """Põe as pessoas de uma planilha na lista (e deixa escolhida a primeira)."""
+        caminho = os.path.normpath(caminho)
+        self.app.lembrar_outro_excel(caminho, pessoas)
+        self.app.esquecer_carregada(caminho)
+        primeiro = ""
+        for pe in pessoas:
+            a = Alvo(caminho, pe, False)
+            self.alvos[self._rot(a)] = a
+            primeiro = primeiro or self._rot(a)
+        for cb in self.combos.values():
+            cb.configure(values=self._valores())
+        if escolher_em is not None and primeiro:
+            escolher_em.set(primeiro)
+        return primeiro
 
     def _mudou(self, bloco):
         v = self.escolhas[bloco]
@@ -25642,16 +25949,14 @@ class DialogoDestino(Dialogo):
             self.grab_set()
             if d.resultado:
                 caminho, nome = d.resultado
-                rot = self._rot(caminho, nome)
-                self.alvos[rot] = ("outro", caminho, nome)
-                v.set(rot)
-                aviso(f"Criei o Excel novo para {nome}:\n{caminho}\n\nAgora é só confirmar com OK para gravar "
-                      "os lançamentos lá.", "Excel criado")
+                self._juntar(caminho, [nome], v)
+                aviso(f"Criei a planilha de {nome}:\n{caminho}\n\nAgora é só confirmar com OK para gravar "
+                      "os lançamentos lá.", "Planilha criada")
                 self.grab_set()
             else:
                 v.set(self.ultimo[bloco])
         elif esc == OPC_ABRIR_EXCEL:
-            c = filedialog.askopenfilename(parent=self, title="Qual Excel vai receber os lançamentos?",
+            c = filedialog.askopenfilename(parent=self, title="Qual planilha vai receber os lançamentos?",
                                            initialdir=self.app.pasta_base,
                                            filetypes=[("Planilha do Excel", "*.xlsx")])
             self.grab_set()
@@ -25674,36 +25979,30 @@ class DialogoDestino(Dialogo):
                 finally:
                     self.configure(cursor="")
                 if pessoas:
-                    c = os.path.normpath(c)
-                    self.app.lembrar_outro_excel(c, pessoas)
-                    for pe in pessoas:
-                        self.alvos[self._rot(c, pe)] = ("outro", c, pe)
-                    v.set(self._rot(c, pessoas[0]))
+                    self._juntar(c, pessoas, v)
                     if len(pessoas) > 1:
-                        aviso(f"Esse Excel tem {len(pessoas)} pessoas: {', '.join(pessoas)}.\n\n"
+                        aviso(f"Essa planilha tem {len(pessoas)} pessoas: {', '.join(pessoas)}.\n\n"
                               "Escolhi a primeira; troque na lista se for outra.")
                         self.grab_set()
         self.ultimo[bloco] = v.get()
-        for cb in self.combos.values():
-            cb.configure(values=self._valores())
         self._atualizar(bloco)
 
     def _atualizar(self, bloco):
         for b, v, previa, lb in self.previas:
             if b is not bloco:
                 continue
-            alvo = self.alvos.get(v.get())
-            if not alvo:
+            a = self.alvos.get(v.get())
+            if a is None:
                 lb.configure(text="")
                 continue
-            if alvo[0] == "este":
-                previa.rotulo.configure(text=f"{b.janela} {alvo[1]}")
-                usados = len(self.plan_.da_janela(alvo[1], b.janela))
+            previa.rotulo.configure(text=a.aba(b.janela))
+            if a.aqui:
+                usados = len(self.plan_.da_janela(a.pessoa, b.janela))
                 lb.configure(text=f"nesta planilha · a aba já tem {usados} · sem limite (vai até o fim do Excel)")
             else:
-                previa.rotulo.configure(text=f"{b.janela} {alvo[2]}")
-                lb.configure(text=f"no OUTRO Excel: {alvo[1]}\nos repetidos que já estiverem lá são pulados; "
-                                  "antes de gravar, uma cópia dele vai para a pasta Backups › Automatico ao lado dele")
+                lb.configure(text=f"⧉ na planilha “{a.caminho}”\nos repetidos que já estiverem lá são pulados; "
+                                  "antes de gravar, uma cópia dela vai para a pasta Backups › Automatico "
+                                  "ao lado dela")
 
     def validar(self):
         esc = {b: self.alvos.get(v.get()) for b, v in self.escolhas.items()}
@@ -25711,8 +26010,8 @@ class DialogoDestino(Dialogo):
             raise ValueError("Escolha a guia de destino de cada lote.")
         por_aba = collections.Counter()
         for (bloco, _, n) in self.itens:
-            if esc[bloco][0] == "este":
-                por_aba[(esc[bloco][1], bloco.janela)] += n
+            if esc[bloco].aqui:
+                por_aba[(esc[bloco].pessoa, bloco.janela)] += n
         for (pessoa, janela), n in por_aba.items():
             sobra = self.plan_.espaco(pessoa, janela)
             if n > sobra:
@@ -25856,7 +26155,9 @@ class TelaImportar(Tela):
             tot += t
             marc += m
             if m:
-                partes.append(f"{m} para a guia “{b.janela} {b.v_pessoa.get()}”")
+                a = b.alvo()
+                partes.append(f"{m} para a guia “{a.aba(b.janela)}”" + ("" if a.aqui else f" ({a.arquivo})")
+                              if a else f"{m} lançamento(s)")
         self.bt_gravar.configure(state="normal" if marc else "disabled",
                                  text=f"✔ Gravar {marc} lançamento(s) na planilha" if marc else
                                       "✔ Gravar os marcados na planilha")
@@ -25885,11 +26186,11 @@ class TelaImportar(Tela):
         aqui, fora = [], []
         for b, _, marcados in pendentes:
             alvo = d.resultado[b]
-            if alvo[0] == "este":
-                b.definir_pessoa(alvo[1], reclassificar=False)
-                aqui.append((b, alvo[1], marcados))
+            b.definir_alvo(alvo.chave, reclassificar=False)
+            if alvo.aqui:
+                aqui.append((b, alvo.pessoa, marcados))
             else:
-                fora.append((b, alvo[1], alvo[2], marcados))
+                fora.append((b, alvo.caminho, alvo.pessoa, marcados))
         msgs, falhas = [], []
         ok = True
         if aqui:
@@ -25916,6 +26217,7 @@ class TelaImportar(Tela):
                     try:
                         n, nv, rep, acr = gravar_em_outro_excel(caminho, pessoa, marcados, b.v_parcelas.get(),
                                                                 b.janela)
+                        self.app.esquecer_carregada(caminho)
                     except PermissionError:
                         falhas.append(f"• {arq}: o Windows não deixou gravar — quase sempre é esse Excel aberto "
                                       "no Excel. Feche-o lá e clique em Gravar de novo.")
@@ -27960,6 +28262,7 @@ class App:
         self.raiz.minsize(1120, 700)
         Tema.aplicar(self.raiz)
         self.cfg_app = ler_json(ARQ_CFG, {})
+        self._cache_outras = {}        # caminho -> (mtime, Planilha) das outras planilhas conhecidas
         self.P = None
         self._ultimo_save = time.time()
         self._mudou_em = None
@@ -28359,6 +28662,58 @@ class App:
     def _titulo_janela(self):
         self.raiz.title(f"Controle Financeiro  —  {os.path.basename(self.plan.caminho)}  "
                         f"({', '.join(self.plan.pessoas)})")
+
+    def planilha_de(self, caminho):
+        """Outra planilha carregada do disco. Fica guardada em memória enquanto o arquivo não mudar."""
+        if mesmo_arquivo(caminho, self.plan.caminho):
+            return self.plan
+        try:
+            mt = os.path.getmtime(caminho)
+        except OSError:
+            self._cache_outras.pop(os.path.normcase(caminho), None)
+            return None
+        chave = os.path.normcase(caminho)
+        guardada = self._cache_outras.get(chave)
+        if guardada and guardada[0] == mt:
+            return guardada[1]
+        salvo = dict(_FREQ_MAPA)
+        try:
+            p = Planilha.abrir(caminho)
+        except Exception:
+            registrar_erro("Não consegui ler " + os.path.basename(caminho), traceback.format_exc(), mostrar=False)
+            return None
+        finally:
+            _FREQ_MAPA.clear()
+            _FREQ_MAPA.update(salvo)
+        self._cache_outras[chave] = (mt, p)
+        if p.pessoas:
+            self.lembrar_outro_excel(caminho, p.pessoas)      # a lista de pessoas de lá fica em dia
+        return p
+
+    def esquecer_carregada(self, caminho):
+        self._cache_outras.pop(os.path.normcase(caminho), None)
+
+    def outras_planilhas(self):
+        """As outras planilhas conhecidas, já lidas (as que não abrirem ficam de fora)."""
+        saida = []
+        for caminho, _ in self.outros_excel():
+            p = self.planilha_de(caminho)
+            if p is not None and p.pessoas:
+                saida.append(p)
+        return saida
+
+    def uniao(self):
+        """Todas as planilhas somadas numa só, em memória."""
+        return planilha_unida([self.plan] + self.outras_planilhas())
+
+    def alvos(self):
+        """Todos os destinos de lançamentos: as pessoas desta planilha e as das outras planilhas."""
+        saida = [Alvo(self.plan.caminho, p, True) for p in self.plan.pessoas]
+        for caminho, pessoas in self.outros_excel():
+            guardada = self._cache_outras.get(os.path.normcase(caminho))
+            for p in (guardada[1].pessoas if guardada else pessoas):
+                saida.append(Alvo(caminho, p, False))
+        return saida
 
     def outros_excel(self):
         """[(caminho, [pessoas])] dos outros Excel já usados como destino, que ainda existem."""
