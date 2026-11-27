@@ -6,11 +6,7 @@ O que ele faz
   • Trabalha DIRETO na sua planilha "Controle Financeiro.xlsx" (a versão 3.x, com as abas
     Lançamentos de cada pessoa, Parcelamentos, Gastos Fixos, Limite do Cartão, Orçamento e Config).
     Só as colunas de entrada são gravadas: fórmulas, gráficos e dashboards do Excel ficam intactos.
-  • IMPORTADOR: arraste ou escolha faturas de cartão e extratos da conta (PDF, CSV ou EXCEL).
-    Um Excel é lido INTEIRO: todas as abas com lançamentos. Se for outra planilha Controle Financeiro,
-    os lançamentos vêm prontos (Tipo, Categoria, Conta e Status como estão lá).
-  • OUTRO EXCEL: na hora de gravar, os lançamentos podem ir para uma planilha separada (outro arquivo),
-    inclusive criada na hora para outra pessoa. “🗂 Trocar planilha” abre esse outro Excel no programa.
+  • IMPORTADOR: arraste ou escolha faturas de cartão e extratos da conta (PDF ou CSV).
     O programa reconhece o tipo, o mês e o titular, sugere Tipo / Categoria / Conta / Status
     usando TODAS as listas da aba Config e o que já está na planilha, e você confere antes de gravar.
   • CALENDÁRIO: clique num dia e veja tudo o que a planilha tem nesse dia (só leitura).
@@ -42,7 +38,7 @@ import unicodedata
 import zipfile
 import zlib
 
-VERSAO = "5.8"
+VERSAO = "5.7"
 PASTA = os.path.dirname(os.path.abspath(__file__))
 NOME_PLANILHA = "Controle Financeiro.xlsx"
 ARQ_LOG = os.path.join(PASTA, "erro.log")
@@ -22419,7 +22415,7 @@ def texto_de_pdf(caminho):
 
 
 # ============================================================================
-#  IMPORTADOR  —  faturas de cartão e extratos (PDF, CSV ou Excel)
+#  IMPORTADOR  —  faturas de cartão e extratos (PDF ou CSV)
 #  Segue o manual da planilha: na fatura tudo é gasto; no extrato o que entrou é Receita e o que saiu é Despesa;
 #  pagamento de fatura = Encerramento de dívida; IOF e Multa têm tipo próprio; devolução = Estorno.
 # ============================================================================
@@ -22515,9 +22511,6 @@ class ArquivoLido:
         self.itens = []                  # dicts: data, desc, valor (sinal original), parcela, extra...
         self.avisos = []
         self.formato = os.path.splitext(caminho)[1].lower().lstrip(".")
-        self.parte = None                # Excel: a aba de onde vieram (ou (pessoa, janela))
-        self.pronto = False              # True = planilha Controle Financeiro: tipo/categoria/conta já vêm prontos
-        self.periodo = ""
 
     @property
     def rotulo_ref(self):
@@ -22583,21 +22576,6 @@ def ler_csv_arquivo(caminho, forcar=None):
     a = ArquivoLido(caminho)
     texto = _decodificar(open(caminho, "rb").read())
     rows = _csv_linhas(texto)
-    return _itens_da_tabela(a, rows, texto, forcar)
-
-
-def _achar_cabecalho(rows):
-    """Linha do cabeçalho (a que tem uma coluna Data) e a coluna da data. (None, None) se não houver."""
-    for i, row in enumerate(rows[:40]):
-        norm = [sem_acento(c).strip() for c in row]
-        for j, c in enumerate(norm):
-            if ("DATA" in c or c.startswith("DATE")) and len(c) < 30:
-                return i, j
-    return None, None
-
-
-def _itens_da_tabela(a, rows, texto, forcar=None):
-    """Lê uma tabela (linhas de texto) de fatura ou extrato: serve para o CSV e para cada aba de um Excel."""
     cab, mapa = None, {}
     for i, row in enumerate(rows[:40]):
         norm = [sem_acento(c).strip() for c in row]
@@ -22892,165 +22870,6 @@ def _pdf_generico(a, texto):
     a.avisos.append("PDF de formato não reconhecido: confira os valores e os sinais com atenção.")
 
 
-# ------------------------------------------------------------------ EXCEL (.xlsx) — o arquivo inteiro
-EXT_EXCEL = (".xlsx", ".xlsm")
-EXT_IMPORTAVEIS = (".pdf", ".csv", ".txt") + EXT_EXCEL + (".xls",)
-
-
-def _txt_celula(v):
-    """Valor de uma célula do Excel como texto, do jeito que o leitor de tabelas entende."""
-    if v is None:
-        return ""
-    if isinstance(v, bool):
-        return "SIM" if v else "NAO"
-    if isinstance(v, float):
-        if v.is_integer() and abs(v) < 1e12 and not (36526 <= v <= 73050):
-            return str(int(v))
-        return f"{v:.2f}".replace(".", ",")
-    return str(v)
-
-
-def _eh_serial_data(v):
-    return isinstance(v, float) and 36526 <= v <= 73050          # 2000 a 2099
-
-
-def _linhas_da_aba(f):
-    """Todas as linhas de uma aba, com os valores crus (fórmulas sem valor guardado ficam vazias)."""
-    if not f.linhas:
-        return []
-    ult_col = max((max(ln["cels"]) for ln in f.linhas.values() if ln["cels"]), default=0)
-    ult_col = min(ult_col, 60)
-    saida = []
-    for n in sorted(f.linhas):
-        saida.append([f.valor(c, n, formulas=True) for c in range(1, ult_col + 1)])   # fórmula: último resultado
-    return saida
-
-
-def _eh_controle_financeiro(pk):
-    """É uma planilha deste programa (tem a Config e abas de lançamentos)?"""
-    if ABA_CONFIG not in pk.abas:
-        return False
-    return any(n.startswith(JANELAS) or n.startswith(ABA_ANTIGA + " ") for n in pk.abas)
-
-
-def _excel_controle_financeiro(caminho, dados, forcar=None, parte=None):
-    """Planilha Controle Financeiro inteira: um “arquivo lido” por aba de lançamentos (pessoa × janela),
-    com Tipo, Categoria, Conta e Status exatamente como estão lá."""
-    salvo = dict(_FREQ_MAPA)
-    try:
-        origem = Planilha.de_bytes(dados)        # abrir troca o mapa global de frequências…
-    finally:
-        _FREQ_MAPA.clear()
-        _FREQ_MAPA.update(salvo)                 # …que volta a ser o da planilha aberta
-    lidos = []
-    for pessoa in origem.pessoas:
-        for janela in JANELAS:
-            if parte and parte != (pessoa, janela):
-                continue
-            regs = [r for r in origem.lanc.get(pessoa, []) if r.janela == janela]
-            if not regs:
-                continue
-            a = ArquivoLido(caminho)
-            a.parte = (pessoa, janela)
-            a.nome = f"{os.path.basename(caminho)} › {janela} {pessoa}"
-            a.pronto = True
-            a.titular = pessoa
-            a.tipo = forcar if forcar in ("fatura", "extrato") else ("fatura" if janela == JAN_CARTAO else "extrato")
-            a.confianca = "forte"
-            a.motivo = (f"pela aba “{janela} {pessoa}” da planilha Controle Financeiro"
-                        if not forcar else "você escolheu esta área")
-            sem_data = 0
-            for r in regs:
-                if r.data is None:
-                    sem_data += 1
-                    continue
-                a.itens.append({"data": r.data, "desc": r.desc, "parcela": r.parcela, "tipo": r.tipo, "cat": r.cat,
-                                "valor": r.valor, "conta": r.conta, "status": r.status, "link": r.link})
-            if sem_data:
-                a.avisos.append(f"{sem_data} linha(s) sem data ficaram de fora.")
-            if a.itens:
-                mx = max(i["data"] for i in a.itens)
-                mn = min(i["data"] for i in a.itens)
-                a.ref = (mx.month, mx.year)
-                a.periodo = f"{fdata(mn)} a {fdata(mx)}"
-            lidos.append(a)
-    if not lidos and not parte:
-        a = ArquivoLido(caminho)
-        a.pronto = True
-        a.avisos.append("Esta planilha Controle Financeiro não tem nenhum lançamento.")
-        lidos.append(a)
-    return lidos
-
-
-def _excel_generico(caminho, pk, forcar=None, parte=None):
-    """Excel de banco (ou feito à mão): lê TODAS as abas visíveis; cada aba com lançamentos vira um arquivo."""
-    lidos, vazias = [], []
-    for nome_aba in pk.abas:
-        if parte and parte != nome_aba:
-            continue
-        if pk.estado.get(nome_aba, "visible") != "visible" and not parte:
-            continue
-        try:
-            f = pk.folha(nome_aba)
-        except Exception:
-            continue
-        crus = _linhas_da_aba(f)
-        if not crus:
-            continue
-        rows = [[_txt_celula(v) for v in r] for r in crus]
-        cab, col_data = _achar_cabecalho(rows)
-        for i, r in enumerate(crus):                  # as datas do Excel vêm como número: viram dd/mm/aaaa
-            for j, v in enumerate(r):
-                if _eh_serial_data(v) and ((cab is not None and i > cab and j == col_data) or
-                                           (cab is None and float(v).is_integer())):
-                    rows[i][j] = fdata(de_serial(v))
-        a = ArquivoLido(caminho)
-        a.parte = nome_aba
-        a.nome = f"{os.path.basename(caminho)} › {nome_aba}" if len(pk.abas) > 1 else os.path.basename(caminho)
-        texto = "\n".join(" ".join(c for c in r if c) for r in rows[:300])
-        _itens_da_tabela(a, rows, texto, forcar)
-        if a.itens:
-            lidos.append(a)
-        else:
-            vazias.append(nome_aba)
-    if not lidos:
-        if parte:
-            return []
-        raise RuntimeError("Não encontrei lançamentos em nenhuma aba deste Excel. Ele precisa ter uma linha de "
-                           "cabeçalho com uma coluna “Data”, uma de descrição e uma de valor.")
-    if vazias and len(lidos):
-        lidos[0].avisos.append("Abas sem lançamentos (ignoradas): " + ", ".join(vazias[:6]) +
-                               ("…" if len(vazias) > 6 else ""))
-    return lidos
-
-
-def ler_excel_arquivo(caminho, forcar=None, parte=None):
-    """Lê o arquivo Excel INTEIRO. Devolve uma lista de “arquivos lidos”, um por aba com lançamentos."""
-    ext = os.path.splitext(caminho)[1].lower()
-    if ext == ".xls":
-        raise RuntimeError("Este é um Excel no formato antigo (.xls). Abra no Excel e use "
-                           "Arquivo › Salvar como › Pasta de Trabalho do Excel (.xlsx), depois importe o .xlsx.")
-    with open(caminho, "rb") as fh:
-        dados = fh.read()
-    try:
-        pk = Pacote(dados)
-    except (zipfile.BadZipFile, KeyError):
-        raise RuntimeError("Não consegui abrir este Excel (o arquivo está protegido por senha ou danificado).")
-    if _eh_controle_financeiro(pk):
-        return _excel_controle_financeiro(caminho, dados, forcar, parte)
-    return _excel_generico(caminho, pk, forcar, parte)
-
-
-def ler_arquivos(caminho, forcar=None, parte=None):
-    """Sempre uma lista: PDF e CSV dão um arquivo lido; um Excel dá um por aba com lançamentos.
-    forcar="fatura"/"extrato" lê como esse tipo, mesmo que o conteúdo diga outra coisa.
-    parte = só aquela aba do Excel (nome da aba, ou (pessoa, janela) numa planilha Controle Financeiro)."""
-    ext = os.path.splitext(caminho)[1].lower()
-    if ext in EXT_EXCEL or ext == ".xls":
-        return ler_excel_arquivo(caminho, forcar, parte)
-    return [ler_arquivo(caminho, forcar)]
-
-
 def ler_arquivo(caminho, forcar=None):
     """forcar="fatura"/"extrato" lê o arquivo como esse tipo, mesmo que o conteúdo diga outra coisa."""
     ext = os.path.splitext(caminho)[1].lower()
@@ -23058,10 +22877,7 @@ def ler_arquivo(caminho, forcar=None):
         return ler_pdf_arquivo(caminho, forcar)
     if ext in (".csv", ".txt"):
         return ler_csv_arquivo(caminho, forcar)
-    if ext in EXT_EXCEL or ext == ".xls":
-        lidos = ler_excel_arquivo(caminho, forcar)
-        return lidos[0]
-    raise RuntimeError(f"Tipo de arquivo não suportado: {ext}. Use PDF, CSV ou Excel (.xlsx).")
+    raise RuntimeError(f"Tipo de arquivo não suportado: {ext}. Use PDF ou CSV.")
 
 
 # ============================================================================ aprendizado e regras
@@ -23236,11 +23052,8 @@ def classificar(arq, plan, pessoa, cartao=None, hoje=None, conta_base=None):
     pagtos_exist = [(r.data, round(r.valor, 2)) for r in existentes if r.tipo == TIPO_QUITACAO and r.data]
     lote = []
     for it in arq.itens:
-        if arq.pronto:
-            p = _prop_pronta(it, plan)
-        else:
-            p = _prop_fatura(it, arq, plan, ap, cartao, hoje) if arq.tipo == "fatura" else \
-                _prop_extrato(it, arq, plan, ap, cartao, hoje, conta_base)
+        p = _prop_fatura(it, arq, plan, ap, cartao, hoje) if arq.tipo == "fatura" else \
+            _prop_extrato(it, arq, plan, ap, cartao, hoje, conta_base)
         if p is None:
             continue
         if abs(p.valor or 0) < 0.005:
@@ -23273,19 +23086,6 @@ def classificar(arq, plan, pessoa, cartao=None, hoje=None, conta_base=None):
                 vistos.append((p.data, p.valor))
     lote.sort(key=lambda p: (p.data or dt.date.max))
     return lote
-
-
-def _prop_pronta(it, plan):
-    """Linha que veio de outra planilha Controle Financeiro: entra exatamente como estava lá."""
-    p = _nova(plan, it, desc=it.get("desc") or "", parcela=it.get("parcela") or "", tipo=it.get("tipo") or "",
-              cat=it.get("cat") or "", valor=abs(it.get("valor") or 0.0), conta=it.get("conta") or "",
-              status=it.get("status") or "", link=it.get("link") or "")
-    p.aviso, p.nivel = "Veio pronto de outra planilha", "ok"
-    if p.cat and p.cat not in plan.categorias_todas():
-        p.aviso, p.nivel = "Categoria que não existe na Config desta planilha — confira", "confira"
-    elif not p.tipo:
-        p.aviso, p.nivel = "Sem Tipo na planilha de origem — confira", "confira"
-    return p
 
 
 def _nova(plan, it, **kw):
@@ -25194,8 +24994,7 @@ class BlocoImport(tk.Frame):
         txt.pack(side="left")
         tk.Label(txt, text=titulo, bg=C_PAINEL, fg=C_TEXTO, font=(Tema.fam, 12, "bold"), anchor="w").pack(fill="x")
         tk.Label(txt, text=subtitulo, bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, anchor="w").pack(fill="x")
-        self.bt_escolher = ttk.Button(cab, text="📂 Escolher PDF, CSV ou Excel…", style="Chave.TButton",
-                                      command=self.escolher)
+        self.bt_escolher = ttk.Button(cab, text="📂 Escolher PDF ou CSV…", style="Chave.TButton", command=self.escolher)
         self.bt_escolher.pack(side="left", padx=(18, 0))
         self.lb_cont = tk.Label(cab, text="", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, justify="right")
         self.lb_cont.pack(side="right")
@@ -25308,9 +25107,7 @@ class BlocoImport(tk.Frame):
     def escolher(self):
         titulo = "Escolher faturas do cartão" if self.tipo == "fatura" else "Escolher extratos da conta"
         caminhos = filedialog.askopenfilenames(title=titulo,
-                                               filetypes=[("Fatura ou extrato (PDF, CSV, Excel)",
-                                                           "*.pdf *.csv *.txt *.xlsx *.xlsm *.xls"),
-                                                          ("Planilha do Excel", "*.xlsx *.xlsm *.xls"),
+                                               filetypes=[("Fatura ou extrato (PDF, CSV)", "*.pdf *.csv *.txt"),
                                                           ("Todos", "*.*")])
         if caminhos:
             self.tela.carregar(caminhos, preferido=self)
@@ -25356,8 +25153,7 @@ class BlocoImport(tk.Frame):
         for a, lote in self.arquivos:
             tit = f" · titular: {a.titular}" if a.titular else ""
             porque = f" · reconhecido {a.motivo}" if getattr(a, "motivo", "") else ""
-            quando = a.periodo or a.rotulo_ref
-            linhas.append(f"✔ {a.nome} — {quando}{tit} · {len(lote)} lançamento(s){porque}")
+            linhas.append(f"✔ {a.nome} — {a.rotulo_ref}{tit} · {len(lote)} lançamento(s){porque}")
             for av in a.avisos:
                 linhas.append(f"   ⚠ {av}")
         if self.arquivos:
@@ -25379,7 +25175,7 @@ class BlocoImport(tk.Frame):
         """Leva os arquivos desta área para a outra, relendo cada um como o tipo de lá."""
         if not self.arquivos:
             return
-        caminhos = [(a.caminho, a.parte) for a, _ in self.arquivos]
+        caminhos = [a.caminho for a, _ in self.arquivos]
         self.limpar()
         self.tela.carregar(caminhos, preferido=self.tela.outra_area(self), insistir=True)
 
@@ -25457,140 +25253,20 @@ class BlocoImport(tk.Frame):
             self._refrescar(iid[0], p)
 
 
-class DialogoPessoasOrigem(Dialogo):
-    """A planilha importada tem várias pessoas: de quem trazer os lançamentos?"""
-
-    def __init__(self, master, arquivo, pessoas, contagem):
-        self.pessoas = pessoas
-        super().__init__(master, "De quem são os lançamentos?", largura=480)
-        g = self.corpo
-        tk.Label(g, text=f"“{arquivo}” é uma planilha Controle Financeiro com {len(pessoas)} pessoas.",
-                 bg=C_FUNDO, fg=C_TEXTO, font=Tema.F_NEG, anchor="w", justify="left",
-                 wraplength=440).pack(fill="x")
-        tk.Label(g, text="Marque de quem trazer os lançamentos. Todos entram na guia que você escolher na "
-                         "tela Importar — para mandar cada pessoa para uma guia diferente, importe uma de cada vez.",
-                 bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w", justify="left",
-                 wraplength=440).pack(fill="x", pady=(4, 8))
-        self.vars = {}
-        for i, nome in enumerate(pessoas):
-            v = tk.BooleanVar(value=(i == 0))
-            tk.Checkbutton(g, text=f"{nome}  ({contagem.get(nome, 0)} lançamento(s))", variable=v, bg=C_FUNDO,
-                           fg=C_TEXTO, font=Tema.F_P, activebackground=C_FUNDO, anchor="w",
-                           highlightthickness=0, bd=0).pack(fill="x")
-            self.vars[nome] = v
-
-    def validar(self):
-        esc = [n for n, v in self.vars.items() if v.get()]
-        if not esc:
-            raise ValueError("Marque pelo menos uma pessoa.")
-        return esc
-
-
-class DialogoNovoExcel(Dialogo):
-    """Cria um Controle Financeiro novo, num arquivo Excel separado, para outra pessoa."""
-
-    def __init__(self, master, app):
-        self.app = app
-        self._escolhido_a_mao = False
-        super().__init__(master, "Nova pessoa em outro Excel", largura=600)
-        g = self.corpo
-        tk.Label(g, text="Uma planilha separada para outra pessoa", bg=C_FUNDO, fg=C_TEXTO,
-                 font=(Tema.fam, 13, "bold"), anchor="w").pack(fill="x")
-        tk.Label(g, text="Vou criar um arquivo Excel novo, igual ao seu (mesmas abas, painéis e listas da Config: "
-                         "categorias, contas e status), só com essa pessoa e sem nenhum lançamento. "
-                         "A sua planilha atual não é alterada.",
-                 bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w", justify="left",
-                 wraplength=560).pack(fill="x", pady=(2, 10))
-        f = tk.Frame(g, bg=C_FUNDO)
-        f.pack(fill="x")
-        self.rotulo(f, "Nome da pessoa", 0)
-        self.v_nome = tk.StringVar()
-        e = ttk.Entry(f, textvariable=self.v_nome, width=24)
-        e.grid(row=0, column=1, sticky="w", pady=(6, 0))
-        e.focus_set()
-        tk.Label(f, text=f"(até {LIMITE_NOME} letras)", bg=C_FUNDO, fg=C_TEXTO2,
-                 font=(Tema.fam, 8)).grid(row=0, column=2, sticky="w", padx=(6, 0), pady=(6, 0))
-        self.rotulo(f, "Arquivo", 1)
-        self.v_arq = tk.StringVar()
-        ttk.Entry(f, textvariable=self.v_arq, width=58, state="readonly").grid(row=1, column=1, columnspan=2,
-                                                                               sticky="w", pady=(6, 0))
-        ttk.Button(f, text="Escolher…", command=self._escolher).grid(row=1, column=3, padx=(6, 0), pady=(6, 0))
-        self.v_nome.trace_add("write", lambda *a: self._sugerir())
-        self._sugerir()
-
-    def _sugerir(self):
-        if self._escolhido_a_mao:
-            return
-        nome = re.sub(r"\s+", " ", self.v_nome.get()).strip()
-        nome = _NOME_PROIBIDO.sub("", nome)
-        self.v_arq.set(os.path.join(self.app.pasta_base, f"Controle Financeiro {nome}.xlsx" if nome else
-                                    "Controle Financeiro (outra pessoa).xlsx"))
-
-    def _escolher(self):
-        atual = self.v_arq.get()
-        c = filedialog.asksaveasfilename(parent=self, title="Onde salvar o Excel novo?", defaultextension=".xlsx",
-                                         initialdir=os.path.dirname(atual) or self.app.pasta_base,
-                                         initialfile=os.path.basename(atual),
-                                         filetypes=[("Planilha do Excel", "*.xlsx")])
-        self.grab_set()
-        if c:
-            self._escolhido_a_mao = True
-            self.v_arq.set(os.path.normpath(c))
-
-    def validar(self):
-        nome = validar_nome_pessoa(self.v_nome.get())
-        caminho = self.v_arq.get().strip()
-        if not caminho.lower().endswith(".xlsx"):
-            caminho += ".xlsx"
-        if mesmo_arquivo(caminho, self.app.plan.caminho):
-            raise ValueError("Esse é o arquivo da planilha que está aberta. Escolha outro nome de arquivo.")
-        if os.path.exists(caminho):
-            raise ValueError(f"Já existe o arquivo “{os.path.basename(caminho)}” nessa pasta.\n\n"
-                             "Para usar um Excel que já existe, escolha “📂 Escolher outro Excel…” na lista.")
-        self.configure(cursor="watch")
-        self.update()
-        try:
-            criar_excel_para_pessoa(caminho, nome, self.app.plan)
-        except ValueError:
-            raise
-        except Exception as e:
-            registrar_erro("Não consegui criar o outro Excel", traceback.format_exc(), mostrar=False)
-            raise ValueError(f"Não consegui criar o arquivo: {e}")
-        finally:
-            try:
-                self.configure(cursor="")
-            except tk.TclError:
-                pass
-        self.app.lembrar_outro_excel(caminho, [nome])
-        return caminho, nome
-
-
-OPC_NOVO_EXCEL = "➕ Nova pessoa em outro Excel…"
-OPC_ABRIR_EXCEL = "📂 Escolher outro Excel…"
-
-
 class DialogoDestino(Dialogo):
-    """Última conferência antes de gravar: em qual guia — desta planilha ou de outro Excel — cada lote entra."""
+    """Última conferência antes de gravar: em qual guia da planilha cada lote vai entrar."""
 
-    def __init__(self, master, app, itens):
-        self.app, self.plan_, self.itens = app, app.plan, itens          # itens = [(bloco, rótulo, n_marcados)]
-        self.escolhas, self.ultimo, self.combos = {}, {}, {}
-        self.alvos = collections.OrderedDict()   # rótulo -> ("este", pessoa) | ("outro", caminho, pessoa)
-        for p in self.plan_.pessoas:
-            self.alvos[p] = ("este", p)
-        for caminho, pessoas in app.outros_excel():
-            for pe in pessoas:
-                self.alvos[self._rot(caminho, pe)] = ("outro", caminho, pe)
-        super().__init__(master, "Onde vou gravar?", largura=700)
+    def __init__(self, master, plan, itens):
+        self.plan_, self.itens = plan, itens          # itens = [(bloco, rótulo, n_marcados)]
+        self.escolhas = {}
+        super().__init__(master, "Onde vou gravar?", largura=640)
         g = self.corpo
         tk.Label(g, text="Confira o destino antes de gravar", bg=C_FUNDO, fg=C_TEXTO,
                  font=(Tema.fam, 13, "bold"), anchor="w").pack(fill="x")
         tk.Label(g, text="Cada lote entra na aba de lançamentos da pessoa escolhida. Nada sai do lugar: "
-                         "as linhas novas vão para as primeiras linhas livres.\n"
-                         "Para mandar para uma planilha SEPARADA (outro arquivo Excel), escolha na lista "
-                         f"“{OPC_NOVO_EXCEL}” ou “{OPC_ABRIR_EXCEL}”.",
+                         "as linhas novas vão para as primeiras linhas livres.",
                  bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w", justify="left",
-                 wraplength=660).pack(fill="x", pady=(2, 10))
+                 wraplength=600).pack(fill="x", pady=(2, 10))
         self.previas = []
         for bloco, rotulo, n in self.itens:
             cx = Cartao(g, "", pad=12)
@@ -25608,109 +25284,36 @@ class DialogoDestino(Dialogo):
             baixo.pack(fill="x", pady=(8, 0))
             tk.Label(baixo, text="entra na guia", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P).pack(side="left")
             v = tk.StringVar(value=bloco.v_pessoa.get())
-            cb = ttk.Combobox(baixo, textvariable=v, values=self._valores(), state="readonly", width=40)
+            cb = ttk.Combobox(baixo, textvariable=v, values=plan.pessoas, state="readonly", width=16)
             cb.pack(side="left", padx=8)
             previa = AbaExcel(baixo, f"{bloco.janela} {v.get()}", bloco.cor, ativa=True, fundo=C_PAINEL)
             previa.pack(side="left", padx=(4, 0))
-            lb = tk.Label(c, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8), anchor="w", justify="left")
-            lb.pack(fill="x", pady=(6, 0))
+            lb = tk.Label(baixo, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8))
+            lb.pack(side="left", padx=(10, 0))
             cb.bind("<<ComboboxSelected>>", lambda e, b=bloco: self._mudou(b))
             self.escolhas[bloco] = v
-            self.ultimo[bloco] = v.get()
-            self.combos[bloco] = cb
             self.previas.append((bloco, v, previa, lb))
             self._atualizar(bloco)
 
-    @staticmethod
-    def _rot(caminho, pessoa):
-        return f"{pessoa}  ·  outro Excel: {os.path.basename(caminho)}"
-
-    def _valores(self):
-        return list(self.alvos) + [OPC_NOVO_EXCEL, OPC_ABRIR_EXCEL]
-
     def _mudou(self, bloco):
-        v = self.escolhas[bloco]
-        esc = v.get()
-        if esc == OPC_NOVO_EXCEL:
-            d = DialogoNovoExcel(self, self.app)
-            try:
-                self.wait_window(d)
-            except tk.TclError:
-                pass
-            self.grab_set()
-            if d.resultado:
-                caminho, nome = d.resultado
-                rot = self._rot(caminho, nome)
-                self.alvos[rot] = ("outro", caminho, nome)
-                v.set(rot)
-                aviso(f"Criei o Excel novo para {nome}:\n{caminho}\n\nAgora é só confirmar com OK para gravar "
-                      "os lançamentos lá.", "Excel criado")
-                self.grab_set()
-            else:
-                v.set(self.ultimo[bloco])
-        elif esc == OPC_ABRIR_EXCEL:
-            c = filedialog.askopenfilename(parent=self, title="Qual Excel vai receber os lançamentos?",
-                                           initialdir=self.app.pasta_base,
-                                           filetypes=[("Planilha do Excel", "*.xlsx")])
-            self.grab_set()
-            if not c:
-                v.set(self.ultimo[bloco])
-            elif mesmo_arquivo(c, self.plan_.caminho):
-                v.set(self.ultimo[bloco])
-                aviso("Essa é a planilha que já está aberta aqui: escolha a pessoa direto na lista.")
-                self.grab_set()
-            else:
-                try:
-                    self.configure(cursor="watch")
-                    self.update()
-                    pessoas = pessoas_do_excel(c)
-                except Exception as e:
-                    v.set(self.ultimo[bloco])
-                    erro(str(e))
-                    self.grab_set()
-                    pessoas = None
-                finally:
-                    self.configure(cursor="")
-                if pessoas:
-                    c = os.path.normpath(c)
-                    self.app.lembrar_outro_excel(c, pessoas)
-                    for pe in pessoas:
-                        self.alvos[self._rot(c, pe)] = ("outro", c, pe)
-                    v.set(self._rot(c, pessoas[0]))
-                    if len(pessoas) > 1:
-                        aviso(f"Esse Excel tem {len(pessoas)} pessoas: {', '.join(pessoas)}.\n\n"
-                              "Escolhi a primeira; troque na lista se for outra.")
-                        self.grab_set()
-        self.ultimo[bloco] = v.get()
-        for cb in self.combos.values():
-            cb.configure(values=self._valores())
         self._atualizar(bloco)
 
     def _atualizar(self, bloco):
         for b, v, previa, lb in self.previas:
             if b is not bloco:
                 continue
-            alvo = self.alvos.get(v.get())
-            if not alvo:
-                lb.configure(text="")
-                continue
-            if alvo[0] == "este":
-                previa.rotulo.configure(text=f"{b.janela} {alvo[1]}")
-                usados = len(self.plan_.da_janela(alvo[1], b.janela))
-                lb.configure(text=f"nesta planilha · a aba já tem {usados} · sem limite (vai até o fim do Excel)")
-            else:
-                previa.rotulo.configure(text=f"{b.janela} {alvo[2]}")
-                lb.configure(text=f"no OUTRO Excel: {alvo[1]}\nos repetidos que já estiverem lá são pulados; "
-                                  "antes de gravar, uma cópia dele vai para a pasta Backups › Automatico ao lado dele")
+            nome = v.get()
+            previa.rotulo.configure(text=f"{b.janela} {nome}")
+            usados = len(self.plan_.da_janela(nome, b.janela))
+            lb.configure(text=f"já tem {usados} · sem limite (vai até o fim do Excel)")
 
     def validar(self):
-        esc = {b: self.alvos.get(v.get()) for b, v in self.escolhas.items()}
+        esc = {b: v.get() for b, v in self.escolhas.items()}
         if not all(esc.values()):
             raise ValueError("Escolha a guia de destino de cada lote.")
         por_aba = collections.Counter()
         for (bloco, _, n) in self.itens:
-            if esc[bloco][0] == "este":
-                por_aba[(esc[bloco][1], bloco.janela)] += n
+            por_aba[(esc[bloco], bloco.janela)] += n
         for (pessoa, janela), n in por_aba.items():
             sobra = self.plan_.espaco(pessoa, janela)
             if n > sobra:
@@ -25736,10 +25339,10 @@ class TelaImportar(Tela):
         painel = ttk.PanedWindow(self, orient="vertical")
         painel.pack(fill="both", expand=True)
         self.bloco_fatura = BlocoImport(
-            painel, self, "fatura", 1, "Fatura do cartão", "o PDF, CSV ou Excel que o banco manda com as compras do cartão",
+            painel, self, "fatura", 1, "Fatura do cartão", "o PDF ou CSV que o banco manda com as compras do cartão",
             "Cartão", "Nenhuma fatura lida ainda — escolha os arquivos acima.", C_ROXO)
         self.bloco_extrato = BlocoImport(
-            painel, self, "extrato", 2, "Extrato da conta corrente", "o PDF, CSV ou Excel com o que entrou e saiu da conta",
+            painel, self, "extrato", 2, "Extrato da conta corrente", "o PDF ou CSV com o que entrou e saiu da conta",
             "Conta", "Nenhum extrato lido ainda — escolha os arquivos acima.", C_TEAL)
         painel.add(self.bloco_fatura, weight=1)
         painel.add(self.bloco_extrato, weight=1)
@@ -25778,21 +25381,15 @@ class TelaImportar(Tela):
         porto = {"fatura": [], "extrato": []}
         problemas, lidos, discordam = [], [], []
         for c in caminhos:
-            c, parte = c if isinstance(c, tuple) else (c, None)     # (caminho, aba) quando vem de um Excel
             try:
-                varios = ler_arquivos(c, forcar=preferido.tipo if (preferido and insistir) else None, parte=parte)
+                a = ler_arquivo(c, forcar=preferido.tipo if (preferido and insistir) else None)
             except Exception as e:
                 problemas.append(f"• {os.path.basename(c)}: {e}")
                 registrar_erro("Não consegui ler " + os.path.basename(c), traceback.format_exc(), mostrar=False)
                 continue
-            varios = self._escolher_pessoas_do_excel(c, varios) if parte is None else varios
-            for a in varios:
-                if not a.itens and a.avisos:
-                    problemas.append(f"• {a.nome}: {a.avisos[0]}")
-                    continue
-                lidos.append(a)
-                if preferido is not None and a.tipo != preferido.tipo and a.confianca == "forte" and not insistir:
-                    discordam.append(a)
+            lidos.append(a)
+            if preferido is not None and a.tipo != preferido.tipo and a.confianca == "forte" and not insistir:
+                discordam.append(a)
 
         levar_para_o_detectado = False
         if discordam:
@@ -25814,10 +25411,7 @@ class TelaImportar(Tela):
                 continue
             if a.tipo != preferido.tipo:                 # a sua escolha manda: releio como o tipo da área
                 try:
-                    if a.parte is not None:
-                        a = (ler_arquivos(a.caminho, forcar=preferido.tipo, parte=a.parte) or [a])[0]
-                    else:
-                        a = ler_arquivo(a.caminho, forcar=preferido.tipo)
+                    a = ler_arquivo(a.caminho, forcar=preferido.tipo)
                 except Exception:
                     registrar_erro("Não consegui reler " + a.nome, traceback.format_exc(), mostrar=False)
             porto[preferido.tipo].append(a)
@@ -25827,24 +25421,6 @@ class TelaImportar(Tela):
         if problemas:
             erro("Alguns arquivos não puderam ser lidos:\n\n" + "\n".join(problemas) +
                  "\n\n(O detalhe técnico ficou no arquivo erro.log, na pasta do programa.)")
-
-    def _escolher_pessoas_do_excel(self, caminho, lidos):
-        """Planilha Controle Financeiro com mais de uma pessoa: pergunta de quem trazer os lançamentos."""
-        donos = []
-        for a in lidos:
-            if a.pronto and a.itens and a.titular and a.titular not in donos:
-                donos.append(a.titular)
-        if len(donos) < 2:
-            return lidos
-        d = DialogoPessoasOrigem(self, os.path.basename(caminho), donos,
-                                 {p: sum(len(a.itens) for a in lidos if a.titular == p) for p in donos})
-        try:
-            self.wait_window(d)
-        except tk.TclError:
-            pass
-        if not d.resultado:
-            return []
-        return [a for a in lidos if not a.pronto or a.titular in d.resultado]
 
     def contar(self):
         tot = marc = 0
@@ -25873,81 +25449,41 @@ class TelaImportar(Tela):
                 pendentes.append((b, rotulo, marcados))
         if not pendentes:
             return
-        d = DialogoDestino(self, self.app, [(b, r, len(ms)) for b, r, ms in pendentes])
+        d = DialogoDestino(self, self.plan, [(b, r, len(ms)) for b, r, ms in pendentes])
         try:
             self.wait_window(d)
         except tk.TclError:
             pass
         if not d.resultado:
             return
-        aqui, fora = [], []
+        trabalho = []
         for b, _, marcados in pendentes:
-            alvo = d.resultado[b]
-            if alvo[0] == "este":
-                b.definir_pessoa(alvo[1], reclassificar=False)
-                aqui.append((b, alvo[1], marcados))
-            else:
-                fora.append((b, alvo[1], alvo[2], marcados))
-        msgs, falhas = [], []
-        ok = True
-        if aqui:
-            porpessoa = collections.Counter()
-            for b, pessoa, marcados in aqui:
-                porpessoa[f"{b.janela} {pessoa}"] += len(marcados)
-            self.plan.empilhar(f"importação de {sum(porpessoa.values())} lançamento(s)")
-            novos = 0
-            for b, pessoa, marcados in aqui:
-                _, nv = gravar_lote(self.plan, pessoa, marcados, b.v_parcelas.get(), janela=b.janela)
-                novos += nv
-                b.limpar()
-            self.app.mudou(recalcular=True)
-            ok = self.app.salvar(mostrar=False)
-            msgs += [f"{n} lançamento(s) gravado(s) na guia “{aba}”." for aba, n in porpessoa.items()]
-            if novos:
-                msgs.append(f"{novos} compra(s) parcelada(s) cadastradas na aba Parcelamentos.")
-        if fora:
-            self.configure(cursor="watch")
-            self.update()
-            try:
-                for b, caminho, pessoa, marcados in fora:
-                    arq = os.path.basename(caminho)
-                    try:
-                        n, nv, rep, acr = gravar_em_outro_excel(caminho, pessoa, marcados, b.v_parcelas.get(),
-                                                                b.janela)
-                    except PermissionError:
-                        falhas.append(f"• {arq}: o Windows não deixou gravar — quase sempre é esse Excel aberto "
-                                      "no Excel. Feche-o lá e clique em Gravar de novo.")
-                        continue
-                    except Exception as e:
-                        registrar_erro("Não consegui gravar no outro Excel", traceback.format_exc(), mostrar=False)
-                        falhas.append(f"• {arq}: {e}")
-                        continue
-                    linha = f"{n} lançamento(s) gravado(s) na guia “{b.janela} {pessoa}” do outro Excel “{arq}”."
-                    if rep:
-                        linha += f" ({rep} repetido(s) que já estavam lá foram pulados.)"
-                    if nv:
-                        linha += f" {nv} compra(s) parcelada(s) cadastradas lá."
-                    if acr:
-                        linha += f" Entraram na Config de lá: {', '.join(acr[:6])}{'…' if len(acr) > 6 else ''}."
-                    msgs.append(linha)
-                    b.limpar()
-            finally:
-                self.configure(cursor="")
-        texto = "\n".join(msgs)
-        if falhas:
-            erro((texto + "\n\n" if texto else "") + "⚠ NÃO CONSEGUI GRAVAR NO OUTRO EXCEL:\n" +
-                 "\n".join(falhas) + "\n\nEsses lançamentos continuam na lista aqui, nada se perdeu.",
-                 "Falta gravar")
-        if aqui and not ok:
+            pessoa = d.resultado[b]
+            b.definir_pessoa(pessoa, reclassificar=False)
+            trabalho.append((b, pessoa, marcados))
+        porpessoa = collections.Counter()
+        for b, pessoa, marcados in trabalho:
+            porpessoa[f"{b.janela} {pessoa}"] += len(marcados)
+        self.plan.empilhar(f"importação de {sum(porpessoa.values())} lançamento(s)")
+        total = novos = 0
+        for b, pessoa, marcados in trabalho:
+            n, nv = gravar_lote(self.plan, pessoa, marcados, b.v_parcelas.get(), janela=b.janela)
+            total += n
+            novos += nv
+            b.limpar()
+        self.app.mudou(recalcular=True)
+        ok = self.app.salvar(mostrar=False)
+        msg = "\n".join(f"{n} lançamento(s) gravado(s) na guia “{aba}”." for aba, n in porpessoa.items())
+        if novos:
+            msg += f"\n{novos} compra(s) parcelada(s) cadastradas na aba Parcelamentos."
+        if ok:
+            aviso(msg + "\n\nA planilha já foi salva.\n\nSe ela estiver aberta no Excel, feche e abra de novo "
+                        "para ver as linhas novas: o Excel não recarrega sozinho.")
+        else:
             motivo = getattr(self.app, "ultimo_erro", "") or "Não consegui gravar o arquivo agora."
-            erro(texto + "\n\n⚠ MAS AINDA NÃO FOI GRAVADO NA PLANILHA DESTE PROGRAMA.\n\n" + motivo +
+            erro(msg + "\n\n⚠ MAS AINDA NÃO FOI GRAVADO NO ARQUIVO.\n\n" + motivo +
                  "\n\nOs lançamentos estão guardados aqui e não se perdem: assim que der, clique em Salvar "
                  "aqui em cima. O programa também tenta sozinho a cada 5 minutos.", "Falta salvar")
-        elif texto and not falhas:
-            aviso(texto + "\n\nTudo já foi salvo.\n\nSe alguma dessas planilhas estiver aberta no Excel, feche e "
-                          "abra de novo para ver as linhas novas: o Excel não recarrega sozinho.")
-        for b in self.blocos:
-            b.mostrar()
 
 
 # ============================================================================ Parcelamentos
@@ -27531,150 +27067,6 @@ def migrar_para_janelas(velho):
     return novo.para_bytes(), nomes
 
 
-# ============================================================================
-#  OUTRO EXCEL — uma planilha separada (outro arquivo) para outra pessoa
-# ============================================================================
-def _sem_mexer_no_mapa_freq(fn):
-    """Abrir outra planilha troca o mapa global de frequências: ao sair, volta o da planilha aberta."""
-    def envolve(*a, **k):
-        salvo = dict(_FREQ_MAPA)
-        try:
-            return fn(*a, **k)
-        finally:
-            _FREQ_MAPA.clear()
-            _FREQ_MAPA.update(salvo)
-    envolve.__name__, envolve.__doc__ = fn.__name__, fn.__doc__
-    return envolve
-
-
-LISTAS_COPIADAS = ("tipos", "cat_receita", "cat_despesa", "contas", "status", "meses", "cat_quitacao")
-
-
-def mesmo_arquivo(a, b):
-    try:
-        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
-    except Exception:
-        return False
-
-
-@_sem_mexer_no_mapa_freq
-def criar_excel_para_pessoa(caminho, nome, base=None):
-    """Cria um Controle Financeiro NOVO, num arquivo separado, só com essa pessoa.
-
-    As listas da Config (categorias, contas, status…) vêm da planilha atual (base), para que tudo o que
-    for importado para lá caiba nas mesmas listas suspensas. Nenhum lançamento é copiado."""
-    nome = validar_nome_pessoa(nome)
-    if os.path.exists(caminho):
-        raise ValueError("Já existe um arquivo com esse nome nessa pasta. Escolha outro nome.")
-    novo = Planilha.de_bytes(_modelo_bytes())
-    aplicar_nomes(novo, [nome])
-    if base is not None:
-        for chave in LISTAS_COPIADAS:
-            if base.cfg.get(chave):
-                novo.cfg[chave] = list(base.cfg[chave])
-        if base.cfg.get("freq"):
-            novo.cfg["freq"] = copy.deepcopy(base.cfg["freq"])
-            definir_mapa_freq(novo.cfg["freq"])
-    novo.cfg["pessoas"] = [nome]
-    novo.ano_base = base.ano_base if base is not None else dt.date.today().year
-    novo.caminho = caminho
-    novo.salvar(caminho)
-    return novo
-
-
-def abrir_excel_destino(caminho):
-    """Abre outro Controle Financeiro para receber lançamentos. Erro claro se não servir."""
-    try:
-        p = Planilha.abrir(caminho)
-    except ValueError:
-        raise
-    except Exception as e:
-        raise ValueError(f"Não consegui abrir “{os.path.basename(caminho)}”: {e}")
-    if p.formato == "antigo":
-        raise ValueError("Esse Excel ainda está no formato antigo (uma aba por pessoa). Abra-o uma vez neste "
-                         "programa (botão “Trocar planilha”) para ele ser convertido, e depois tente de novo.")
-    if not p.pessoas:
-        raise ValueError("Esse Excel não tem nenhuma pessoa cadastrada.")
-    return p
-
-
-def _completar_config(dest, lote):
-    """Categorias e contas usadas no lote que não existem na Config do outro Excel entram na lista dele
-    (até o número de vagas que os painéis enxergam). Devolve o que foi acrescentado."""
-    novos = []
-    for p in lote:
-        if p.cat:
-            if p.cat in dest.categorias_todas():
-                pass
-            else:
-                chave = ("cat_receita" if p.tipo == TIPO_RECEITA else
-                         "cat_quitacao" if p.tipo == TIPO_QUITACAO else "cat_despesa")
-                if len(dest.cfg[chave]) < CONFIG_VAGAS.get(chave, 40):
-                    dest.cfg[chave].append(p.cat)
-                    novos.append(p.cat)
-        if p.conta and p.conta not in dest.cfg["contas"] and len(dest.cfg["contas"]) < CONFIG_VAGAS["contas"]:
-            dest.cfg["contas"].append(p.conta)
-            novos.append(p.conta)
-        if p.status and p.status not in dest.cfg["status"] and len(dest.cfg["status"]) < CONFIG_VAGAS["status"]:
-            dest.cfg["status"].append(p.status)
-            novos.append(p.status)
-    return novos
-
-
-@_sem_mexer_no_mapa_freq
-def pessoas_do_excel(caminho):
-    """Só para mostrar na tela: as pessoas de outro Controle Financeiro."""
-    return list(abrir_excel_destino(caminho).pessoas)
-
-
-@_sem_mexer_no_mapa_freq
-def gravar_em_outro_excel(caminho, pessoa, lote, cadastrar_parcelas, janela, pasta_backup=None):
-    """Grava um lote em OUTRO arquivo Excel (abre do disco, tira os repetidos, guarda backup, grava).
-    Devolve (gravados, parcelamentos_novos, repetidos_pulados, itens_acrescentados_na_config)."""
-    dest = abrir_excel_destino(caminho)
-    if pessoa not in dest.pessoas:
-        raise ValueError(f"O Excel “{os.path.basename(caminho)}” não tem mais a pessoa “{pessoa}”.")
-    ja = collections.Counter((r.data, round(r.valor, 2), chave_exata(r.desc)) for r in dest.lanc.get(pessoa, []))
-    novos, repetidos = [], 0
-    for p in lote:
-        if not p.marcado:
-            continue
-        k = (p.data, round(p.valor, 2), chave_exata(p.desc))
-        if ja[k] > 0:
-            ja[k] -= 1
-            repetidos += 1
-            continue
-        novos.append(p)
-    if not novos:
-        return 0, 0, repetidos, []
-    if dest.aberta_no_excel():
-        raise ValueError(f"“{os.path.basename(caminho)}” está aberto no Excel. Feche-o lá (o Excel tranca o "
-                         "arquivo) e clique em Gravar de novo.")
-    if dest.espaco(pessoa, janela) < len(novos):
-        raise ValueError(f"A aba “{janela} {pessoa}” do outro Excel não tem espaço para {len(novos)} lançamento(s).")
-    acrescentados = _completar_config(dest, novos)
-    ano_antes = dest.ano_base
-    n, nv = gravar_lote(dest, pessoa, novos, cadastrar_parcelas, janela=janela)
-    dest.ano_base = max(ano_antes, dest.ano_base)
-    pasta_backup = pasta_backup or os.path.join(os.path.dirname(os.path.abspath(caminho)), "Backups", "Automatico")
-    try:
-        os.makedirs(pasta_backup, exist_ok=True)
-        base = os.path.splitext(os.path.basename(caminho))[0]
-        carimbo = time.strftime("%Y-%m-%d %H-%M-%S")
-        destino, k = os.path.join(pasta_backup, f"{base} {carimbo}.xlsx"), 1
-        while os.path.exists(destino):
-            k += 1
-            destino = os.path.join(pasta_backup, f"{base} {carimbo} ({k}).xlsx")
-        shutil.copyfile(caminho, destino)
-        meus = sorted(glob.glob(os.path.join(pasta_backup, glob.escape(base) + " 20*.xlsx")), key=os.path.getmtime)
-        for velho in meus[:-MAX_BACKUPS]:               # deste arquivo, guarda só os últimos
-            os.remove(velho)
-    except Exception:
-        registrar_erro("Backup do outro Excel falhou", traceback.format_exc(), mostrar=False)
-    dest.salvar()
-    return n, nv, repetidos, acrescentados
-
-
 def _modelo_bytes():
     """O .xlsx zerado, remontado a partir das partes embutidas."""
     partes = json.loads(zlib.decompress(base64.b64decode(MODELO_B64)).decode("utf-8"))
@@ -27723,7 +27115,6 @@ class App:
         for p in (self.pasta_auto, self.pasta_manual):
             os.makedirs(p, exist_ok=True)
         self.tela_atual = None
-        self._titulo_janela()
         self._montar()
         self.raiz.protocol("WM_DELETE_WINDOW", self.fechar)
         self.raiz.bind("<Control-s>", lambda e: self.salvar())
@@ -27879,7 +27270,6 @@ class App:
         ttk.Button(topo, text="💾 Salvar", style="Chave.TButton", command=self.salvar).pack(side="right", padx=(6, 14), pady=8)
         ttk.Button(topo, text="📂 Abrir no Excel", command=self.abrir_excel).pack(side="right", padx=(6, 0))
         ttk.Button(topo, text="🛟 Backup manual", command=self.backup_manual).pack(side="right", padx=(6, 0))
-        ttk.Button(topo, text="🗂 Trocar planilha", command=self.trocar_planilha).pack(side="right", padx=(6, 0))
         self.bt_desfazer = ttk.Button(topo, text="↩ Desfazer", command=self.desfazer, state="disabled")
         self.bt_desfazer.pack(side="right", padx=(6, 0))
         self.lb_status = tk.Label(topo, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8), justify="right")
@@ -27904,7 +27294,7 @@ class App:
             caminhos = self.raiz.tk.splitlist(ev.data)
         except Exception:
             caminhos = [ev.data]
-        caminhos = [c for c in caminhos if os.path.splitext(c)[1].lower() in EXT_IMPORTAVEIS]
+        caminhos = [c for c in caminhos if os.path.splitext(c)[1].lower() in (".pdf", ".csv", ".txt")]
         if caminhos:
             n = self.TELAS.index(TelaImportar)
             self.trocar_tela(n)
@@ -27979,7 +27369,7 @@ class App:
 
     # ------------------------------------------------ salvar e backups
     def _destino_backup(self, pasta):
-        base = os.path.splitext(os.path.basename(self.plan.caminho))[0] + time.strftime(" %Y-%m-%d %H-%M-%S")
+        base = time.strftime("Controle Financeiro %Y-%m-%d %H-%M-%S")
         destino, n = os.path.join(pasta, base + ".xlsx"), 1
         while os.path.exists(destino):              # duas gravações no mesmo segundo não se sobrepõem
             n += 1
@@ -27991,9 +27381,7 @@ class App:
         try:
             if os.path.exists(self.plan.caminho):
                 shutil.copyfile(self.plan.caminho, self._destino_backup(self.pasta_auto))
-            base = os.path.splitext(os.path.basename(self.plan.caminho))[0]
-            antigos = sorted(glob.glob(os.path.join(self.pasta_auto, glob.escape(base) + " 20*.xlsx")),
-                             key=os.path.getmtime)
+            antigos = sorted(glob.glob(os.path.join(self.pasta_auto, "*.xlsx")), key=os.path.getmtime)
             for v in antigos[:-MAX_BACKUPS]:
                 os.remove(v)
         except Exception:
@@ -28050,7 +27438,7 @@ class App:
                                     "Quase sempre é a própria planilha aberta no Excel: feche-a lá e clique "
                                     "em Salvar aqui em cima.\n\n"
                                     "Se o Excel não estiver aberto, pode ter sobrado na pasta um arquivo de "
-                                    f"trava chamado «~${os.path.basename(self.plan.caminho)}» (ele fica escondido). "
+                                    f"trava chamado «~${NOME_PLANILHA}» (ele fica escondido). "
                                     "Apague esse arquivo e tente de novo.")
             else:
                 self.ultimo_erro = f"Não consegui gravar o arquivo: {e}"
@@ -28096,91 +27484,6 @@ class App:
     def desfazer(self):
         if self.plan.desfazer():
             self.mudou(recalcular=True)
-
-    # ------------------------------------------------ outros Excel (planilhas separadas de outras pessoas)
-    def _titulo_janela(self):
-        self.raiz.title(f"Controle Financeiro  —  {os.path.basename(self.plan.caminho)}  "
-                        f"({', '.join(self.plan.pessoas)})")
-
-    def outros_excel(self):
-        """[(caminho, [pessoas])] dos outros Excel já usados como destino, que ainda existem."""
-        saida = []
-        for d in self.cfg_app.get("outros_excel", []):
-            c = d.get("caminho") or ""
-            if c and os.path.exists(c) and not mesmo_arquivo(c, self.plan.caminho) and d.get("pessoas"):
-                saida.append((c, list(d["pessoas"])))
-        return saida
-
-    def lembrar_outro_excel(self, caminho, pessoas):
-        lista = [d for d in self.cfg_app.get("outros_excel", []) if not mesmo_arquivo(d.get("caminho", ""), caminho)]
-        lista.insert(0, {"caminho": os.path.normpath(caminho), "pessoas": list(pessoas)})
-        self.cfg_app["outros_excel"] = lista[:12]
-        try:
-            gravar_json(ARQ_CFG, self.cfg_app)
-        except Exception:
-            registrar_erro("Não consegui gravar a configuração", traceback.format_exc(), mostrar=False)
-
-    def trocar_planilha(self):
-        """Passa a trabalhar em outro arquivo Excel (por exemplo, a planilha separada de outra pessoa)."""
-        if self.plan.sujo:
-            r = messagebox.askyesnocancel("Trocar planilha", "Há alterações ainda não salvas nesta planilha.\n\n"
-                                                             "Salvar antes de trocar?")
-            if r is None:
-                return
-            if r and not self.salvar(mostrar=False):
-                if not confirmar("Não consegui salvar. Trocar mesmo assim e perder as alterações?"):
-                    return
-        c = filedialog.askopenfilename(title="Qual planilha abrir no programa?", initialdir=self.pasta_base,
-                                       filetypes=[("Planilha do Excel", "*.xlsx")])
-        if not c or mesmo_arquivo(c, self.plan.caminho):
-            return
-        anterior = self.plan.caminho
-        try:
-            self.raiz.configure(cursor="watch")
-            self.raiz.update()
-            novo = Planilha.abrir(c)
-        except Exception as e:
-            registrar_erro("Não consegui abrir a planilha", traceback.format_exc(), mostrar=False)
-            erro(f"Não consegui abrir essa planilha:\n\n{e}")
-            definir_mapa_freq(self.plan.cfg.get("freq"))
-            return
-        finally:
-            self.raiz.configure(cursor="")
-        velho_dict = dict(self.plan.__dict__)
-        self.plan.__dict__.update(novo.__dict__)
-        if not self._converter_formato_antigo():
-            self.plan.__dict__.clear()
-            self.plan.__dict__.update(velho_dict)
-            definir_mapa_freq(self.plan.cfg.get("freq"))
-            return
-        if not self.plan.pessoas:
-            self.plan.__dict__.clear()
-            self.plan.__dict__.update(velho_dict)
-            definir_mapa_freq(self.plan.cfg.get("freq"))
-            erro("Essa planilha não tem nenhuma pessoa cadastrada.")
-            return
-        self.lembrar_outro_excel(anterior, list(velho_dict.get("pessoas") or []))
-        self.cfg_app["planilha"] = os.path.normpath(c)
-        gravar_json(ARQ_CFG, self.cfg_app)
-        self._sujo_inicial = False
-        self._atualizar_paineis()
-        self.pasta_base = os.path.dirname(os.path.abspath(self.plan.caminho))
-        self.pasta_auto = os.path.join(self.pasta_base, "Backups", "Automatico")
-        self.pasta_manual = os.path.join(self.pasta_base, "Backups", "Manual")
-        for p in (self.pasta_auto, self.pasta_manual):
-            os.makedirs(p, exist_ok=True)
-        self._ultimo_save = time.time()
-        self._mudou_em = None
-        self.plan._pilha = []
-        self._titulo_janela()
-        for t in self.telas:
-            for b in getattr(t, "blocos", ()):
-                b.limpar()
-        self.recalcular()
-        self.mudou()
-        aviso(f"Agora o programa está trabalhando em:\n{self.plan.caminho}\n\n"
-              f"Pessoas: {', '.join(self.plan.pessoas)}\n\n"
-              "Ele também abre esta planilha da próxima vez. Para voltar, use “🗂 Trocar planilha” de novo.")
 
     # ------------------------------------------------ comprovantes
     def guardar_comprovante(self, pessoa, origem, desc, data_txt):
