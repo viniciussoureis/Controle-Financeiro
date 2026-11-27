@@ -19,7 +19,8 @@ O que ele faz
   • CALENDÁRIO: clique num dia e veja tudo o que a planilha tem nesse dia (só leitura).
   • DASHBOARDS dentro do programa (mesmos números do Excel): “Esta planilha” (tudo junto, ou uma aba
     de uma pessoa) e “Todas as planilhas” (todas as planilhas somadas, com a comparação entre elas).
-  • SALVAR, BACKUP MANUAL (nunca apagado) e ABRIR NO EXCEL num clique.
+  • SALVAR, BACKUP MANUAL (nunca apagado) e ABRIR NO EXCEL num clique — e, quando há mais de uma
+    planilha, o “Abrir no Excel” pergunta qual delas você quer ver.
   • Salva sozinho a cada 5 minutos e guarda os 20 últimos backups automáticos.
 """
 import base64
@@ -46,7 +47,7 @@ import unicodedata
 import zipfile
 import zlib
 
-VERSAO = "6.0"
+VERSAO = "6.1"
 PASTA = os.path.dirname(os.path.abspath(__file__))
 NOME_PLANILHA = "Controle Financeiro.xlsx"
 ARQ_LOG = os.path.join(PASTA, "erro.log")
@@ -28055,6 +28056,39 @@ class Progresso(tk.Toplevel):
             pass
 
 
+class DialogoAbrirExcel(Dialogo):
+    """Qual planilha abrir no Excel — a que está aberta no programa ou outra que ele conhece."""
+
+    def __init__(self, master, app):
+        self.app = app
+        super().__init__(master, "Abrir no Excel", largura=600)
+        g = self.corpo
+        tk.Label(g, text="Qual planilha abrir no Excel?", bg=C_FUNDO, fg=C_TEXTO,
+                 font=(Tema.fam, 13, "bold"), anchor="w").pack(fill="x")
+        tk.Label(g, text="Isto só abre o arquivo no Excel para você olhar ou mexer. O programa continua "
+                         "trabalhando na planilha de agora — para trocar, use “🗂 Trocar planilha”.",
+                 bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w", justify="left",
+                 wraplength=540).pack(fill="x", pady=(2, 10))
+        self.v = tk.StringVar(value=app.plan.caminho)
+        cx = Cartao(g, "", pad=12)
+        cx.pack(fill="x")
+        c = cx.corpo()
+        tk.Radiobutton(c, text=f"{os.path.basename(app.plan.caminho)} — {', '.join(app.plan.pessoas)}"
+                               "      (a que está aberta no programa)", variable=self.v,
+                       value=app.plan.caminho, bg=C_PAINEL, fg=C_TEXTO, font=Tema.F_NEG,
+                       activebackground=C_PAINEL, anchor="w", highlightthickness=0, bd=0).pack(fill="x")
+        for caminho, pessoas in app.outros_excel():
+            tk.Radiobutton(c, text=f"{os.path.basename(caminho)} — {', '.join(pessoas)}", variable=self.v,
+                           value=caminho, bg=C_PAINEL, fg=C_TEXTO, font=Tema.F_P, activebackground=C_PAINEL,
+                           anchor="w", highlightthickness=0, bd=0).pack(fill="x")
+
+    def validar(self):
+        c = self.v.get()
+        if not c or not os.path.exists(c):
+            raise ValueError("Esse arquivo não está mais nessa pasta.")
+        return c
+
+
 class DialogoTrocarPlanilha(Dialogo):
     """Qual planilha o programa vai usar: outra que já existe, ou planilhas novas criadas na hora."""
 
@@ -28064,7 +28098,6 @@ class DialogoTrocarPlanilha(Dialogo):
         self.nomes = []                     # StringVar de cada planilha nova
         self.rotulos = []
         self.n = 2
-        self.caminho_existente = ""
         super().__init__(master, "Trocar planilha", largura=720)
         g = self.corpo
         tk.Label(g, text="Qual planilha o programa vai usar?", bg=C_FUNDO, fg=C_TEXTO,
@@ -28072,21 +28105,37 @@ class DialogoTrocarPlanilha(Dialogo):
         tk.Label(g, text=f"Agora o programa está trabalhando em “{os.path.basename(app.plan.caminho)}”  "
                          f"({', '.join(app.plan.pessoas)}).",
                  bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w").pack(fill="x", pady=(2, 10))
-        self.v_modo = tk.StringVar(value="criar")
+        conhecidas = app.outros_excel()
+        self.v_modo = tk.StringVar(value="abrir" if conhecidas else "criar")
+        self.v_qual = tk.StringVar(value=conhecidas[0][0] if conhecidas else "")
 
-        # ---- opção 1: abrir uma que já existe
+        # ---- opção 1: abrir uma que já existe (as que o programa conhece aparecem na lista)
         cx1 = Cartao(g, "", pad=12)
         cx1.pack(fill="x", pady=(0, 8))
         c1 = cx1.corpo()
         tk.Radiobutton(c1, text="Abrir uma planilha que já existe", variable=self.v_modo, value="abrir",
                        bg=C_PAINEL, fg=C_TEXTO, font=Tema.F_NEG, activebackground=C_PAINEL, anchor="w",
                        highlightthickness=0, bd=0, command=self._pintar).pack(fill="x")
+        tk.Label(c1, text=f"•  {os.path.basename(app.plan.caminho)} — {', '.join(app.plan.pessoas)}"
+                          "      (é a que está aberta agora)", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P,
+                 anchor="w").pack(fill="x", padx=(18, 0), pady=(4, 0))
+        self.radios = []
+        for caminho, pessoas in conhecidas:
+            rb = tk.Radiobutton(c1, text=f"{os.path.basename(caminho)} — {', '.join(pessoas)}",
+                                variable=self.v_qual, value=caminho, bg=C_PAINEL, fg=C_TEXTO, font=Tema.F_P,
+                                activebackground=C_PAINEL, anchor="w", highlightthickness=0, bd=0,
+                                command=self._escolheu_da_lista)
+            rb.pack(fill="x", padx=(14, 0))
+            self.radios.append(rb)
+        if not conhecidas:
+            tk.Label(c1, text="O programa ainda não conhece outra planilha — use o botão abaixo para achar "
+                              "o arquivo dela.", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8), anchor="w",
+                     justify="left", wraplength=640).pack(fill="x", padx=(18, 0), pady=(2, 0))
         linha = tk.Frame(c1, bg=C_PAINEL)
-        linha.pack(fill="x", pady=(4, 0))
-        self.bt_arquivo = ttk.Button(linha, text="📂 Escolher arquivo…", command=self._escolher_existente)
-        self.bt_arquivo.pack(side="left")
-        self.lb_arquivo = tk.Label(linha, text="nenhum arquivo escolhido", bg=C_PAINEL, fg=C_TEXTO2,
-                                   font=Tema.F_P, anchor="w")
+        linha.pack(fill="x", pady=(6, 0))
+        self.bt_arquivo = ttk.Button(linha, text="📂 Escolher outro arquivo…", command=self._escolher_existente)
+        self.bt_arquivo.pack(side="left", padx=(14, 0))
+        self.lb_arquivo = tk.Label(linha, text="", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, anchor="w")
         self.lb_arquivo.pack(side="left", padx=(10, 0))
 
         # ---- opção 2: criar novas, zeradas
@@ -28183,6 +28232,8 @@ class DialogoTrocarPlanilha(Dialogo):
         for w in (self.bt_pasta, self.ck_abrir):
             w.configure(state=estado)
         self.bt_arquivo.configure(state="disabled" if criar else "normal")
+        for rb in self.radios:
+            rb.configure(state="disabled" if criar else "normal")
         for f in (self.campos,):
             for linha in f.winfo_children():
                 for w in linha.winfo_children():
@@ -28193,14 +28244,19 @@ class DialogoTrocarPlanilha(Dialogo):
         self.lb_n.configure(fg=C_AZUL if criar else "#B6C2CF")
 
     # ---------------------------------------------------------------- escolhas
+    def _escolheu_da_lista(self):
+        self.lb_arquivo.configure(text="")
+        self.v_modo.set("abrir")
+        self._pintar()
+
     def _escolher_existente(self):
         c = filedialog.askopenfilename(parent=self, title="Qual planilha abrir no programa?",
                                        initialdir=self.pasta, filetypes=[("Planilha do Excel", "*.xlsx")])
         self.grab_set()
         if not c:
             return
-        self.caminho_existente = os.path.normpath(c)
-        self.lb_arquivo.configure(text=self.caminho_existente, fg=C_TEXTO)
+        self.v_qual.set(os.path.normpath(c))
+        self.lb_arquivo.configure(text=os.path.basename(c), fg=C_TEXTO)
         self.v_modo.set("abrir")
         self._pintar()
 
@@ -28215,13 +28271,14 @@ class DialogoTrocarPlanilha(Dialogo):
     # ---------------------------------------------------------------- OK
     def validar(self):
         if self.v_modo.get() == "abrir":
-            if not self.caminho_existente:
-                raise ValueError("Clique em “Escolher arquivo…” e aponte a planilha que você quer abrir.")
-            if not os.path.exists(self.caminho_existente):
-                raise ValueError("Esse arquivo não está mais nessa pasta.")
-            if mesmo_arquivo(self.caminho_existente, self.app.plan.caminho):
-                raise ValueError("Essa é a planilha que já está aberta aqui.")
-            return ("abrir", self.caminho_existente, False)
+            caminho = self.v_qual.get().strip()
+            if not caminho:
+                raise ValueError("Marque qual planilha abrir, ou clique em “Escolher outro arquivo…”.")
+            if not os.path.exists(caminho):
+                raise ValueError(f"O arquivo “{os.path.basename(caminho)}” não está mais nessa pasta.")
+            if mesmo_arquivo(caminho, self.app.plan.caminho):
+                raise ValueError("Essa é a planilha que já está aberta aqui. Marque outra da lista.")
+            return ("abrir", caminho, False)
         pedidos, vistos = [], set()
         for i in range(self.n):
             bruto = self.nomes[i].get()
@@ -28644,15 +28701,32 @@ class App:
         aviso(f"Backup manual guardado em:\n{destino}\n\nEssa pasta nunca é apagada pelo programa.")
 
     def abrir_excel(self):
-        if self.plan.sujo and not self.salvar(mostrar=False):
+        """Abre uma planilha no Excel. Se o programa conhecer outras, pergunta qual."""
+        caminho = self.plan.caminho
+        if self.outros_excel():
+            d = DialogoAbrirExcel(self.raiz, self)
+            try:
+                self.raiz.wait_window(d)
+            except tk.TclError:
+                pass
+            if not d.resultado:
+                return
+            caminho = d.resultado
+        daqui = mesmo_arquivo(caminho, self.plan.caminho)
+        if daqui and self.plan.sujo and not self.salvar(mostrar=False):
             if not confirmar("Não consegui salvar antes de abrir. Abrir a versão do disco mesmo assim?"):
                 return
         try:
-            abrir_arquivo(self.plan.caminho)
+            abrir_arquivo(caminho)
         except Exception as e:
             erro(f"Não consegui abrir: {e}")
             return
-        aviso("Abri a planilha no Excel.\n\nDepois de mexer lá, feche o Excel antes de salvar por aqui.")
+        if daqui:
+            aviso("Abri a planilha no Excel.\n\nDepois de mexer lá, feche o Excel antes de salvar por aqui.")
+        else:
+            aviso(f"Abri “{os.path.basename(caminho)}” no Excel.\n\nO programa continua trabalhando em "
+                  f"“{os.path.basename(self.plan.caminho)}”. O que você mudar lá é lido sozinho nos painéis "
+                  "de todas as planilhas, assim que você salvar no Excel.")
 
     def desfazer(self):
         if self.plan.desfazer():
