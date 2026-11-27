@@ -1,0 +1,10 @@
+Backups/
+*.xlsx
+configuracao.json
+__pycache__/
+.env
+*.pyc
+.venv/
+venv/
+build/
+dist/
