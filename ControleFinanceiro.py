@@ -37,7 +37,7 @@ import unicodedata
 import zipfile
 import zlib
 
-VERSAO = "5.2"
+VERSAO = "5.6"
 PASTA = os.path.dirname(os.path.abspath(__file__))
 NOME_PLANILHA = "Controle Financeiro.xlsx"
 ARQ_LOG = os.path.join(PASTA, "erro.log")
@@ -50,7 +50,10 @@ MAX_BACKUPS = 20            # automáticos mantidos; os mais antigos são apagad
 ANO_MIN = 2025              # primeiro ano que aparece no seletor dos dashboards
 ANO_MAX = 2050              # último ano que aparece no seletor dos dashboards
 LIMITE_NOME = 13           # “Cartão de Crédito ” + nome tem de caber nos 31 do Excel
-LIMITE_LINHAS = 4000        # linhas por pessoa na aba Lançamentos (4 a 4003)
+LINHA_MAX_EXCEL = 1048576   # última linha que o Excel tem
+LIMITE_LINHAS = LINHA_MAX_EXCEL - 3   # lançamentos por aba: da linha 4 até o fim do Excel
+RESERVA_LANC = 1000         # linhas já formatadas (com fórmulas) depois do último lançamento
+RESERVA_FIXO = 300          # idem na aba Gastos Fixos (a partir da linha 8)
 
 
 # ======================================================================= erros
@@ -19546,6 +19549,14 @@ class Folha:
         except ValueError:
             return None
 
+    def formula(self, col, lin):
+        """Texto da fórmula (só fórmulas normais; as compartilhadas filhas voltam None)."""
+        cel = self._cel(col, lin)
+        if not cel:
+            return None
+        m = re.search(r"<f\b[^>]*>(.*?)</f>", cel, re.S)
+        return html.unescape(m.group(1)) if m else None
+
     def tem_formula(self, col, lin):
         cel = self._cel(col, lin)
         return bool(cel and "<f" in cel)
@@ -19600,6 +19611,110 @@ class Folha:
         partes.append(self.cauda)
         xml = "".join(partes)
         return xml
+
+
+def _formula_na_linha(txt, base, lin):
+    """Copia uma fórmula da linha base para outra linha (só as referências relativas de linha mudam)."""
+    return re.sub(r"(?<![A-Za-z0-9_$])(\$?[A-Z]{1,3})%d(?!\d)" % base, lambda m: f"{m.group(1)}{lin}", txt)
+
+
+def _ultima_formatada(f, col, lin0):
+    linhas = [n for n in f.linhas if n >= lin0 and f.tem_formula(col, n)]
+    return max(linhas) if linhas else None
+
+
+def _estender_linhas(f, cols, lin_formula, ate, col_marca):
+    """Cria linhas formatadas (estilos + fórmulas da linha lin_formula) até a linha ‘ate’."""
+    ult = _ultima_formatada(f, col_marca, lin_formula)
+    if ult is None or ate <= ult:
+        return
+    modelo = {c: f.estilo(c, ult) for c in cols}
+    formulas = {c: f.formula(c, lin_formula) for c in cols if f.tem_formula(c, lin_formula)}
+    attrs = re.sub(r'\s+spans="[^"]*"', "", f.linhas[ult]["attrs"])
+    for lin in range(ult + 1, ate + 1):
+        for c in cols:
+            if c in formulas and formulas[c]:
+                f.definir_formula(c, lin, _formula_na_linha(formulas[c], lin_formula, lin), modelo[c])
+            elif not f._cel(c, lin) or f.estilo(c, lin) is None:
+                f.definir(c, lin, f.valor(c, lin), modelo[c])
+        f.linhas[lin]["attrs"] = re.sub(r'\br="\d+"', f'r="{lin}"', attrs)
+        f.linhas[lin]["orig"] = None
+    f.cabeca = re.sub(r'(<dimension ref="[A-Z]+\d+:[A-Z]+)(\d+)"',
+                      lambda m: f'{m.group(1)}{max(int(m.group(2)), ate)}"', f.cabeca)
+
+
+def _estilo_nas_colunas(f, cols, lin_modelo):
+    """Estilo padrão das colunas (<col style=…>): o que for digitado abaixo da última linha formatada
+    já sai com o formato certo."""
+    m = re.search(r"<cols>(.*?)</cols>", f.cabeca, re.S)
+    if not m:
+        return
+    for lin in range(1, lin_modelo):           # cabeçalho: célula explícita, para não herdar o estilo da coluna
+        for c in cols:
+            if not f._cel(c, lin):
+                f.definir(c, lin, None, "0")
+    m = re.search(r"<cols>(.*?)</cols>", f.cabeca, re.S)
+    idx = {col_idx(c): c for c in cols}
+    def _col(mc):
+        el = mc.group(0)
+        a = int(re.search(r'min="(\d+)"', el).group(1))
+        b = int(re.search(r'max="(\d+)"', el).group(1))
+        if a != b or a not in idx or ' style="' in el:
+            return el
+        est = f.estilo(idx[a], lin_modelo)
+        return el.replace("<col ", f'<col style="{est}" ', 1) if est else el
+    novo = re.sub(r"<col\b[^>]*/>", _col, m.group(1))
+    if novo != m.group(1):
+        f.cabeca = f.cabeca[:m.start(1)] + novo + f.cabeca[m.end(1):]
+        f.alterada = True
+
+
+def preparar_folha_lanc(f, ate):
+    """Aba de lançamentos: linhas formatadas até ‘ate’ e estilo padrão nas colunas B a M."""
+    cols = [col_letra(i) for i in range(col_idx("B"), col_idx("M") + 1)]
+    _estender_linhas(f, cols, LANC_LIN0, ate, "C")
+    _estilo_nas_colunas(f, cols, LANC_LIN0 + 1)
+
+
+def preparar_folha_fixos(f, ate):
+    """Aba Gastos Fixos: linhas formatadas (com as fórmulas de I a L) até ‘ate’."""
+    cols = [col_letra(i) for i in range(col_idx("B"), col_idx("L") + 1)]
+    _estender_linhas(f, cols, FIXO_LIN0, ate, "I")
+    _estilo_nas_colunas(f, cols, FIXO_LIN0)
+
+
+_RE_TRECHOS = re.compile(r"<f\b[^>]*>.*?</f>|sqref=\"[^\"]*\"|<xm:sqref>.*?</xm:sqref>", re.S)
+
+
+def ampliar_ate_o_fim(xml, fixos=False):
+    """Faixas que paravam na linha 4002/4003 (lançamentos) ou 47 (gastos fixos) passam a ir até a última
+    linha do Excel — fórmulas, validações e formatação condicional. Só mexe em fórmulas e sqref."""
+    fim = str(LINHA_MAX_EXCEL)
+    def _trecho(m):
+        t = m.group(0)
+        t = re.sub(r"(:\$[A-Z]{1,3}\$)400[23](?!\d)", r"\g<1>" + fim, t)
+        t = re.sub(r"(\b[A-Z]{1,3}\d+:[A-Z]{1,3})400[23](?!\d)", r"\g<1>" + fim, t)
+        if fixos:
+            t = re.sub(r"(:\$?[A-Z]{1,3}\$?)47(?!\d)", r"\g<1>" + fim, t)
+        return t
+    return _RE_TRECHOS.sub(_trecho, xml)
+
+
+def tirar_calcchain(partes):
+    """Remove a cadeia de cálculo (o Excel monta de novo ao abrir). Evita aviso de reparo quando
+    fórmulas mudam de lugar."""
+    nome = "xl/calcChain.xml"
+    if nome not in partes:
+        return
+    del partes[nome]
+    rels = "xl/_rels/workbook.xml.rels"
+    if rels in partes:
+        t = partes[rels].decode("utf-8")
+        partes[rels] = re.sub(r'<Relationship\b[^>]*Target="calcChain\.xml"[^>]*/>', "", t).encode("utf-8")
+    ct = "[Content_Types].xml"
+    if ct in partes:
+        t = partes[ct].decode("utf-8")
+        partes[ct] = re.sub(r'<Override\b[^>]*PartName="/xl/calcChain\.xml"[^>]*/>', "", t).encode("utf-8")
 
 
 def cita_aba(corpo, nome):
@@ -19705,6 +19820,22 @@ class Pacote:
         for nome, f in self._folhas.items():
             if f.alterada:
                 partes[self.abas[nome]] = f.para_xml().encode("utf-8")
+        parte_fixos = self.abas.get("Gastos Fixos")
+        for nome_aba, parte in self.abas.items():
+            bruto = partes.get(parte)
+            if not bruto:
+                continue
+            if b"400" not in bruto and parte != parte_fixos:
+                continue
+            xml = bruto.decode("utf-8")
+            novo = ampliar_ate_o_fim(xml, fixos=(parte == parte_fixos))
+            if novo != xml:
+                partes[parte] = novo.encode("utf-8")
+        if getattr(self, "sem_calcchain", False):
+            wbx = partes["xl/workbook.xml"].decode("utf-8")
+            wbx = wbx.replace("'Gastos Fixos'!$B$1:$L$67", "'Gastos Fixos'!$B$1:$P$47")
+            partes["xl/workbook.xml"] = wbx.encode("utf-8")
+            tirar_calcchain(partes)
         wb = limpar_nomes_mortos(partes["xl/workbook.xml"].decode("utf-8"))
         if "fullCalcOnLoad" not in wb:       # o Excel recalcula tudo ao abrir (os números dos dashboards acompanham)
             if "<calcPr" in wb:
@@ -19715,7 +19846,8 @@ class Pacote:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=nivel) as z:
             for n in self.ordem:
-                z.writestr(n, partes[n])
+                if n in partes:
+                    z.writestr(n, partes[n])
         return buf.getvalue()
 
 
@@ -19779,8 +19911,58 @@ COLS_LANC = ("B", "D", "E", "G", "H", "I", "J", "K", "L")      # data, desc, par
 LANC_LIN0 = 4
 COLS_PARC = ("B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M")
 PARC_LIN0, PARC_LIN1 = 8, 127
-COLS_FIXO = ("B", "C", "D", "E", "F", "G", "H", "I")
-FIXO_LIN0, FIXO_LIN1 = 8, 47
+COLS_FIXO = ("B", "C", "D", "E", "F", "G", "H")
+CHAVES_FIXO = ("pessoa", "desc", "cat", "conta", "dia", "valor", "freq")
+FIXO_LIN0, FIXO_LIN1 = 8, 47      # 47 = fim das versões antigas; agora a tabela vai até o fim do Excel
+FIXO_MAX = LINHA_MAX_EXCEL
+CAB_FREQ = "Frequência"            # cabeçalho da coluna H da aba Gastos Fixos (caixa com a lista da Config)
+CAB_FREQ_V54 = "A cada (meses)"     # versão 5.4: a H guardava o número de meses
+FREQUENCIAS = [(1, "Mensal"), (2, "Bimestral"), (3, "Trimestral"), (4, "Quadrimestral"),
+               (6, "Semestral"), (12, "Anual")]
+FREQ_COL_NOME, FREQ_COL_MESES = "X", "Y"   # lista de frequências na aba Config (X = nome, Y = meses)
+FREQ_VAGAS = 40
+_FREQ_MAPA = {}                     # nome (minúsculo) -> meses, da lista da Config aberta
+
+
+def definir_mapa_freq(lista):
+    _FREQ_MAPA.clear()
+    for nome, n in lista or []:
+        _FREQ_MAPA[str(nome).casefold()] = n
+
+
+def meses_de(v):
+    """Quantos meses entre um pagamento e outro: aceita o nome da lista da Config ou um número."""
+    if v in (None, ""):
+        return 1
+    if isinstance(v, (int, float)):
+        n = v
+    else:
+        t = str(v).strip()
+        n = _FREQ_MAPA.get(t.casefold())
+        if n is None:
+            n = {nm.casefold(): k for k, nm in FREQUENCIAS}.get(t.casefold())
+        if n is None:
+            m = re.search(r"\d+", t)
+            n = int(m.group()) if m else 1
+    try:
+        n = int(round(float(n)))
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(n, 120))
+
+
+def freq_fixo(f):
+    return meses_de(f.get("freq"))
+
+
+def nome_da_freq(lista, n):
+    """Primeiro nome da lista da Config com aquele número de meses (None se não houver)."""
+    for nome, k in lista or []:
+        if k == n:
+            return nome
+    return None
+
+
 COLS_LIM = ("B", "C", "D", "E", "F")
 LIM_LIN0, LIM_LIN1 = 10, 17
 ORC_LIN0, ORC_LIN1 = 8, 48
@@ -19839,7 +20021,8 @@ class Planilha:
         p._ler_config()
         p._ler_lancamentos()
         p._ler_apoio()
-        p.sujo = False
+        # planilha antiga: grava a coluna de frequência (e a lista da Config) no próximo salvar
+        p.sujo = not aba_fixos_pronta(p.pacote) or p._freq_faltando
         return p
 
     def _ler_config(self):
@@ -19856,6 +20039,18 @@ class Planilha:
             self.cfg["meses"] = list(MESES_PADRAO)
         if not self.cfg["tipos"]:
             self.cfg["tipos"] = list(TIPOS_PADRAO)
+        # frequências dos gastos fixos (colunas X e Y)
+        self._freq_faltando = (f.valor(FREQ_COL_NOME, 3) or "") != CAB_FREQ
+        freqs = []
+        if not self._freq_faltando:
+            for lin in range(CONFIG_LIN0, CONFIG_LIN0 + FREQ_VAGAS):
+                nome = f.valor(FREQ_COL_NOME, lin)
+                if nome in (None, ""):
+                    break
+                nome = str(nome).strip() if not isinstance(nome, float) else str(int(nome))
+                freqs.append([nome, meses_de(f.valor(FREQ_COL_MESES, lin))])
+        self.cfg["freq"] = freqs or [[n, k] for k, n in FREQUENCIAS]
+        definir_mapa_freq(self.cfg["freq"])
         self.pessoas = list(self.cfg["pessoas"])
         self._orig["config"] = copy.deepcopy(self.cfg)
 
@@ -19907,7 +20102,8 @@ class Planilha:
             return
         f = self.pacote.folha(aba)
         linhas, orig = [], []
-        for lin in range(LANC_LIN0, LANC_LIN0 + LIMITE_LINHAS):
+        ultima = max([n for n in f.linhas if n >= LANC_LIN0] or [LANC_LIN0 - 1])
+        for lin in range(LANC_LIN0, ultima + 1):
             v = [f.valor(c, lin) for c in COLS_LANC]
             if all(x in (None, "") for x in v):
                 orig.append((None,) * 9)
@@ -19937,13 +20133,19 @@ class Planilha:
                 self.parc.append(self._reg_parc(v, lin))
         if "Gastos Fixos" in pk.abas:
             f = pk.folha("Gastos Fixos")
-            for lin in range(FIXO_LIN0, FIXO_LIN1 + 1):
+            novo = aba_fixos_pronta(pk)
+            v54 = (f.valor("H", 7) or "") == CAB_FREQ_V54
+            antiga_m = (f.valor("M", 7) or "") == CAB_FREQ_V54
+            fim = max([n for n in f.linhas if n >= FIXO_LIN0] or [FIXO_LIN1]) if novo else FIXO_LIN1
+            for lin in range(FIXO_LIN0, fim + 1):
                 v = [f.valor(c, lin) for c in COLS_FIXO]
-                if all(x in (None, "") for x in v):
-                    continue
+                if not novo and not v54:   # planilha antiga: H era data; a frequência (se havia) estava na M
+                    v[6] = f.valor("M", lin) if antiga_m else None
+                if all(x in (None, "") for x in v[1:]):
+                    continue          # linha vazia (ou só com a pessoa preenchida): fica livre para um novo gasto
                 self.fixos.append({"_lin": lin, "pessoa": self._s(v[0]), "desc": self._s(v[1]), "cat": self._s(v[2]),
                                    "conta": self._s(v[3]), "dia": self._i(v[4]), "valor": self._f(v[5]),
-                                   "inicio": self._d(v[6]), "fim": self._d(v[7])})
+                                   "freq": self._nome_freq(v[6])})
         if "Limite do Cartão" in pk.abas:
             f = pk.folha("Limite do Cartão")
             self.limite_corte = self._d(f.valor("E", 5))
@@ -19992,6 +20194,30 @@ class Planilha:
         if isinstance(v, float):
             return de_serial(v)
         return para_data(v) if v not in (None, "") else None
+
+    def _nome_freq(self, v):
+        """Nome da frequência para um gasto fixo. Um número de meses vira o nome da lista da Config
+        (e, se não houver nenhum com esses meses, entra na lista como “A cada N meses”)."""
+        lista = self.cfg["freq"]
+        if isinstance(v, str) and v.strip():
+            t = v.strip()
+            for nome, _ in lista:
+                if nome.casefold() == t.casefold():
+                    return nome
+            if not re.fullmatch(r"\s*\d+([.,]\d+)?\s*", t):
+                n = meses_de(t)
+                lista.append([t, n])
+                definir_mapa_freq(lista)
+                self._freq_faltando = True
+                return t
+        n = meses_de(self._f(v) if v not in (None, "") else 1)
+        nome = nome_da_freq(lista, n)
+        if not nome:
+            nome = "Mensal" if n == 1 else f"A cada {n} meses"
+            lista.append([nome, n])
+            definir_mapa_freq(lista)
+            self._freq_faltando = True
+        return nome
 
     def _reg_parc(self, v, lin=None):
         return {"_lin": lin, "compra": self._d(v[0]), "pessoa": self._s(v[1]), "desc": self._s(v[2]), "cat": self._s(v[3]),
@@ -20105,22 +20331,29 @@ class Planilha:
     # ---------------------------------------------------------------- gravar
     def _grade(self, pessoa, janela):
         """Uma posição por linha da aba: cada lançamento fica na linha que já era dele (nada se desloca);
-        os novos entram na primeira linha livre. Linha vazia = None."""
-        grade = [None] * LIMITE_LINHAS
+        os novos entram na primeira linha livre. Linha vazia = None. A grade cresce até o fim do Excel."""
+        regs = self.da_janela(pessoa, janela)
+        base = len(self._orig.get(self.chave_orig(pessoa, janela)) or [])
+        tam = max([r.lin - LANC_LIN0 + 1 for r in regs if r.lin and LANC_LIN0 <= r.lin <= LINHA_MAX_EXCEL]
+                  + [base])
+        grade = [None] * tam
         novos = []
-        for r in self.da_janela(pessoa, janela):
+        for r in regs:
             i = (r.lin - LANC_LIN0) if r.lin else None
-            if i is not None and 0 <= i < LIMITE_LINHAS and grade[i] is None:
+            if i is not None and 0 <= i < tam and grade[i] is None:
                 grade[i] = r
             else:
                 novos.append(r)
         livre = 0
         for r in novos:
-            while livre < LIMITE_LINHAS and grade[livre] is not None:
+            while livre < len(grade) and grade[livre] is not None:
                 livre += 1
             if livre >= LIMITE_LINHAS:
-                raise ValueError(f"A aba “{janela} {pessoa}” chegou ao limite de {LIMITE_LINHAS} lançamentos.")
-            grade[livre] = r
+                raise ValueError(f"A aba “{janela} {pessoa}” chegou ao limite de linhas do Excel.")
+            if livre == len(grade):
+                grade.append(r)
+            else:
+                grade[livre] = r
         return grade
 
     def para_bytes(self):
@@ -20134,9 +20367,11 @@ class Planilha:
                     continue
                 f = pk.folha(aba)
                 novo = [r.tupla() if r else (None,) * 9 for r in self._grade(pessoa, janela)]
-                orig = self._orig.get(self.chave_orig(pessoa, janela)) or [(None,) * 9] * LIMITE_LINHAS
-                orig = orig + [(None,) * 9] * (LIMITE_LINHAS - len(orig))
-                for i in range(LIMITE_LINHAS):
+                orig = list(self._orig.get(self.chave_orig(pessoa, janela)) or [])
+                n = max(len(novo), len(orig))
+                novo += [(None,) * 9] * (n - len(novo))
+                orig += [(None,) * 9] * (n - len(orig))
+                for i in range(n):
                     if novo[i] == orig[i]:
                         continue
                     lin = LANC_LIN0 + i
@@ -20144,6 +20379,9 @@ class Planilha:
                         if novo[i][k] != orig[i][k]:
                             v = novo[i][k]
                             f.definir(col, lin, None if v in (None, "") else v)
+                usadas = [i for i in range(n) if novo[i] != (None,) * 9]
+                ultima = LANC_LIN0 + (usadas[-1] if usadas else 0)
+                preparar_folha_lanc(f, min(LINHA_MAX_EXCEL, ultima + RESERVA_LANC))
         self._gravar_config(pk)
         self._gravar_apoio(pk)
         return pk.gerar()
@@ -20152,6 +20390,8 @@ class Planilha:
         f = pk.folha(ABA_CONFIG)
         gravar_listas_auxiliares(f, self.cfg)          # listas escondidas que alimentam o Excel
         antes = self._orig.get("config", {})
+        if self.cfg.get("freq") != antes.get("freq") or (f.valor(FREQ_COL_NOME, 3) or "") != CAB_FREQ:
+            gravar_frequencias_config(pk, f, self.cfg["freq"])
         for k, col in CONFIG_COLS.items():
             atual, ant = self.cfg.get(k, []), antes.get(k, [])
             if atual == ant:
@@ -20187,7 +20427,9 @@ class Planilha:
                 except StopIteration:
                     raise ValueError(f"A aba {nome} não tem mais linhas livres (máximo {lin1 - lin0 + 1}).")
         final = {r["_lin"]: r for r in lista}
-        for lin in range(lin0, lin1 + 1):
+        for lin in sorted(set(final) | set(orig_por_lin)):
+            if not lin0 <= lin <= lin1:
+                continue
             n, o = final.get(lin), orig_por_lin.get(lin)
             if n is None and o is None:
                 continue
@@ -20203,10 +20445,22 @@ class Planilha:
             self._gravar_tabela(pk.folha("Parcelamentos"), self.parc, ant.get("parc", []),
                                 ("compra", "pessoa", "desc", "cat", "conta", "avista", "n", "parcela", "primeira",
                                  "paga", "data_paga", "valor_pago"), COLS_PARC, PARC_LIN0, PARC_LIN1, "Parcelamentos")
-        if "Gastos Fixos" in pk.abas and self.fixos != ant.get("fixos"):
-            self._gravar_tabela(pk.folha("Gastos Fixos"), self.fixos, ant.get("fixos", []),
-                                ("pessoa", "desc", "cat", "conta", "dia", "valor", "inicio", "fim"), COLS_FIXO,
-                                FIXO_LIN0, FIXO_LIN1, "Gastos Fixos")
+        if "Gastos Fixos" in pk.abas:
+            f = pk.folha("Gastos Fixos")
+            migrar = not aba_fixos_pronta(pk)
+            if migrar:
+                ajustar_aba_fixos(f, self.pessoas)
+                pk.sem_calcchain = True          # o Excel refaz a ordem de cálculo ao abrir
+                # tudo regravado no layout novo (a coluna H deixa de ser data)
+                orig = [dict({k: object() for k in CHAVES_FIXO}, _lin=r.get("_lin"))
+                        for r in ant.get("fixos", []) if r.get("_lin")]
+            else:
+                orig = ant.get("fixos", [])
+            if migrar or self.fixos != ant.get("fixos"):
+                self._gravar_tabela(f, self.fixos, orig, CHAVES_FIXO, COLS_FIXO,
+                                    FIXO_LIN0, FIXO_MAX, "Gastos Fixos")
+            ultima = max([r["_lin"] for r in self.fixos if r.get("_lin")] or [FIXO_LIN0])
+            preparar_folha_fixos(f, max(FIXO_LIN0 + RESERVA_FIXO - 1, ultima + 50))
         if "Limite do Cartão" in pk.abas and (self.limites != ant.get("limites") or self.limite_corte != ant.get("corte")):
             f = pk.folha("Limite do Cartão")
             if self.limite_corte != ant.get("corte"):
@@ -20600,7 +20854,7 @@ def desenho(ancoras):
 
 
 # ---------------------------------------------------------------- fórmulas
-LIN_FIM = 3 + LIMITE_LINHAS
+LIN_FIM = LINHA_MAX_EXCEL
 
 
 class FormulasJanela:
@@ -21016,7 +21270,7 @@ CT_TABELA = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+x
 def clonar_lancamentos(partes, ordem, aba_origem, parte_origem, nome_novo, titulo, cor, livres, textos, depois_de):
     """Cria uma aba de lançamentos nova, igualzinha à de origem mas vazia."""
     f = Folha(partes[parte_origem].decode("utf-8"), textos)
-    for lin in range(LANC_LIN0, LANC_LIN0 + LIMITE_LINHAS):
+    for lin in sorted(n for n in f.linhas if n >= LANC_LIN0):
         for col in COLS_LANC:
             if f._cel(col, lin) is not None:
                 f.definir(col, lin, None)
@@ -21203,6 +21457,172 @@ def construir_paineis(partes, ordem, pessoas, cfg=None, ano=None):
     return criados + [PAINEL_GERAL]
 
 
+# ---------------------------------------------------------------- aba Gastos Fixos: frequência
+def aba_fixos_pronta(pk):
+    """A aba Gastos Fixos já está no layout 5.5 (H = Frequência, caixa com a lista da Config)?"""
+    return "Gastos Fixos" not in pk.abas or (pk.folha("Gastos Fixos").valor("H", 7) or "") == CAB_FREQ
+
+
+def gravar_frequencias_config(pk, f, lista):
+    """Colunas X (nome) e Y (meses) da aba Config: a lista que aparece na caixa “Frequência” dos gastos fixos."""
+    est_cab, est_cheio = f.estilo("P", 3), f.estilo("P", CONFIG_LIN0)
+    est_vazio = None
+    for lin in range(CONFIG_LIN0, CONFIG_LIN1 + 1):
+        if not f.valor("P", lin) and f._cel("P", lin):
+            est_vazio = f.estilo("P", lin)
+            break
+    est_vazio = est_vazio or est_cheio
+    if (f.valor(FREQ_COL_NOME, 3) or "") != CAB_FREQ:
+        f.definir(FREQ_COL_NOME, 2, "Frequências dos gastos fixos: escreva o nome e, ao lado, de quantos em "
+                                    "quantos meses é pago. Elas aparecem na caixa “Frequência” da aba Gastos Fixos.",
+                  f.estilo("N", 2))
+        f.definir(FREQ_COL_NOME, 3, CAB_FREQ, est_cab)
+        f.definir(FREQ_COL_MESES, 3, "A cada (meses)", est_cab)
+        m = re.search(r"<cols>(.*?)</cols>", f.cabeca, re.S)
+        if m and 'min="24"' not in m.group(1):
+            f.cabeca = f.cabeca.replace("</cols>", '<col min="23" max="23" width="2" customWidth="1"/>'
+                                        '<col min="24" max="24" width="24" customWidth="1"/>'
+                                        '<col min="25" max="25" width="14" customWidth="1"/></cols>', 1)
+        f.cabeca = re.sub(r'(<dimension ref="[A-Z]+\d+:)[A-X](\d+)"', r'\1Y\2"', f.cabeca)
+    for i in range(FREQ_VAGAS):
+        lin = CONFIG_LIN0 + i
+        if i < len(lista):
+            f.definir(FREQ_COL_NOME, lin, lista[i][0], est_cheio)
+            f.definir(FREQ_COL_MESES, lin, int(lista[i][1]), est_cheio)
+        elif f.valor(FREQ_COL_NOME, lin) not in (None, "") or f.valor(FREQ_COL_MESES, lin) not in (None, "") \
+                or f.estilo(FREQ_COL_NOME, lin) != est_vazio:
+            f.definir(FREQ_COL_NOME, lin, None, est_vazio)
+            f.definir(FREQ_COL_MESES, lin, None, est_vazio)
+    fim = CONFIG_LIN0 + FREQ_VAGAS - 1
+    wb = pk.partes["xl/workbook.xml"].decode("utf-8")
+    wb = definir_nome(wb, "FreqLista", f'OFFSET(Config!${FREQ_COL_NOME}${CONFIG_LIN0},0,0,'
+                                       f'MAX(1,COUNTIF(Config!${FREQ_COL_NOME}${CONFIG_LIN0}:${FREQ_COL_NOME}${fim},'
+                                       f'"?*")),1)')
+    wb = wb.replace("Config!$B$1:$Q$46", "Config!$B$1:$Y$46")
+    pk.partes["xl/workbook.xml"] = wb.encode("utf-8")
+
+
+def ajustar_aba_fixos(f, pessoas):
+    """Passa a aba Gastos Fixos para o layout 5.5:
+         G Valor de cada pagamento · H Frequência (caixa com a lista da Config) · I A cada (meses) ·
+         J Pagamentos no ano · K Total no ano · L Por mês (média)   e, ao lado (N:P), o resumo.
+    Os valores da H são gravados depois, pela tabela (nomes da lista)."""
+    L0, L1 = FIXO_LIN0, FIXO_LIN1
+    est_cab = f.estilo("G", 7)
+    est_txt_in = f.estilo("E", L0)               # texto amarelo com lista (como a Conta)
+    est_calc = f.estilo("J", L0 + 2) or f.estilo("J", L0)
+    est_din = f.estilo("K", L0 + 2) or f.estilo("K", L0)
+    est_rot = f.estilo("B", 49) or f.estilo("N", 12) or f.estilo("N", 9)
+    est_tot = f.estilo("G", 49) or f.estilo("O", 12) or est_din
+    est_tot_g = f.estilo("G", 51) or f.estilo("O", 8) or est_tot
+    est_rot_g = f.estilo("B", 51) or f.estilo("N", 8) or est_rot
+    est_cab_n = f.estilo("N", 7) or est_cab
+
+    for col, txt in (("G", "Valor de cada pagamento"), ("H", CAB_FREQ), ("I", "A cada (meses)"),
+                     ("J", "Pagamentos no ano"), ("K", "Total no ano"), ("L", "Por mês (média)")):
+        f.definir(col, 7, txt, est_cab)
+    f.definir("M", 7, None, f.estilo("M", 6))
+    f.definir("B", 2, "GASTOS FIXOS  ·  o que se repete todo mês, a cada 3 meses, 6 meses, todo ano…")
+    f.definir("B", 5, "Aluguel, escola, plano de saúde, IPVA, seguro, assinaturas… uma linha por gasto que se "
+                      "repete. Preencha as colunas amarelas.   “Frequência” é uma caixa com as opções da aba "
+                      "Config (colunas X e Y): lá você cria quantas quiser, com o nome e de quantos em quantos "
+                      "meses é pago.   “Valor de cada pagamento” é o que sai a cada vez.   A planilha calcula "
+                      "quantos pagamentos dá no ano, o total no ano e quanto isso pesa por mês (um anual de "
+                      "1.200 = 100 por mês).   O resumo ao lado soma tudo.")
+
+    cfg_n = f"Config!${FREQ_COL_NOME}${CONFIG_LIN0}:${FREQ_COL_NOME}${CONFIG_LIN0 + FREQ_VAGAS - 1}"
+    cfg_m = f"Config!${FREQ_COL_MESES}${CONFIG_LIN0}:${FREQ_COL_MESES}${CONFIG_LIN0 + FREQ_VAGAS - 1}"
+    for lin in range(L0, L1 + 1):
+        f.definir("H", lin, f.valor("H", lin) if isinstance(f.valor("H", lin), str) else None, est_txt_in)
+        f.definir_formula("I", lin, f'IF($G{lin}="","",IFERROR(INDEX({cfg_m},MATCH($H{lin},{cfg_n},0)),'
+                                    f'IF(ISNUMBER($H{lin}),$H{lin},1)))', est_calc)
+        per = f"MAX(1,$I{lin})"
+        f.definir_formula("J", lin, f'IF($G{lin}="","",ROUND(12/{per},2))', est_calc)
+        f.definir_formula("K", lin, f'IF($G{lin}="","",ROUND($G{lin}*12/{per},2))', est_din)
+        f.definir_formula("L", lin, f'IF($G{lin}="","",ROUND($G{lin}/{per},2))', est_din)
+        f.definir("M", lin, None, f.estilo("M", 6))
+
+    # o quadro antigo de baixo (que dependia das datas) sai
+    for lin in [n for n in f.linhas if n > L1]:
+        del f.linhas[lin]
+    f.cauda = re.sub(r'<mergeCell ref="[A-Z]+(\d+):[A-Z]+\d+"/>',
+                     lambda m: "" if int(m.group(1)) > L1 else m.group(0), f.cauda)
+    f.cauda = re.sub(r'<mergeCells count="\d+">', lambda m: f'<mergeCells count="{f.cauda.count("<mergeCell ")}">',
+                     f.cauda)
+    f.cauda = f.cauda.replace('<mergeCells count="0"></mergeCells>', "")
+    f.cauda = re.sub(r'<conditionalFormatting sqref="H55:H66">.*?</conditionalFormatting>', "", f.cauda,
+                     flags=re.S)
+    for velho, novo in (('ref="B2:L3"', 'ref="B2:P3"'), ('ref="B5:L6"', 'ref="B5:P6"'),
+                        ('ref="B2:M3"', 'ref="B2:P3"'), ('ref="B5:M6"', 'ref="B5:P6"')):
+        f.cauda = f.cauda.replace(velho, novo, 1)
+
+    # resumo ao lado (N:P): limpa o que havia e monta de novo
+    for lin in range(7, L1 + 1):
+        for col in ("N", "O", "P"):
+            if f._cel(col, lin):
+                f.definir(col, lin, None, "")
+    G = f"$G${L0}:$G${L1}"
+    K, Lm, B, H = (f"${c}${L0}:${c}${L1}" for c in ("K", "L", "B", "H"))
+    f.definir("N", 7, "RESUMO DOS GASTOS FIXOS", est_cab_n)
+    f.definir("O", 7, "Por mês", est_cab_n)
+    f.definir("P", 7, "Por ano", est_cab_n)
+    f.definir("N", 8, "TOTAL GERAL", est_rot_g)
+    f.definir_formula("O", 8, f"SUM({Lm})", est_tot_g)
+    f.definir_formula("P", 8, f"SUM({K})", est_tot_g)
+    f.definir_formula("N", 9, f'COUNT({G})&" gasto(s) fixo(s)"', est_rot)
+    f.definir("O", 9, None, est_rot)
+    f.definir("P", 9, None, est_rot)
+    lin = 11
+    f.definir("N", lin, "Por pessoa", est_cab_n)
+    f.definir("O", lin, "Por mês", est_cab_n)
+    f.definir("P", lin, "Por ano", est_cab_n)
+    for p in pessoas:
+        lin += 1
+        f.definir("N", lin, p, est_rot)
+        f.definir_formula("O", lin, f'SUMIFS({Lm},{B},$N{lin})', est_tot)
+        f.definir_formula("P", lin, f'SUMIFS({K},{B},$N{lin})', est_tot)
+    lin += 2
+    f.definir("N", lin, "Por frequência", est_cab_n)
+    f.definir("O", lin, "Por mês", est_cab_n)
+    f.definir("P", lin, "Por ano", est_cab_n)
+    l_ini = lin + 1
+    for k in range(12):                        # acompanha as 12 primeiras frequências da Config
+        lin += 1
+        ref = f"Config!${FREQ_COL_NOME}${CONFIG_LIN0 + k}"
+        f.definir_formula("N", lin, f'IF({ref}="","",{ref})', est_rot)
+        f.definir_formula("O", lin, f'IF($N{lin}="","",SUMIFS({Lm},{H},$N{lin}))', est_tot)
+        f.definir_formula("P", lin, f'IF($N{lin}="","",SUMIFS({K},{H},$N{lin}))', est_tot)
+    lin += 1
+    f.definir("N", lin, "Outras", est_rot)
+    f.definir_formula("O", lin, f"$O$8-SUM(O{l_ini}:O{lin - 1})", est_tot)
+    f.definir_formula("P", lin, f"$P$8-SUM(P{l_ini}:P{lin - 1})", est_tot)
+
+    cols = ('<col min="7" max="7" width="14" customWidth="1"/><col min="8" max="8" width="16" customWidth="1"/>'
+            '<col min="9" max="9" width="11" customWidth="1"/><col min="10" max="10" width="12" customWidth="1"/>'
+            '<col min="11" max="12" width="15" customWidth="1"/><col min="13" max="13" width="3" customWidth="1"/>'
+            '<col min="14" max="14" width="26" customWidth="1"/><col min="15" max="16" width="15" customWidth="1"/>')
+    m = re.search(r"<cols>(.*?)</cols>", f.cabeca, re.S)
+    if m:
+        mantidas = [c for c in re.findall(r"<col\b[^>]*/>", m.group(1))
+                    if int(re.search(r'min="(\d+)"', c).group(1)) < 7]
+        f.cabeca = f.cabeca[:m.start()] + "<cols>" + "".join(mantidas) + cols + "</cols>" + f.cabeca[m.end():]
+    f.cabeca = re.sub(r'(<dimension ref=")[^"]*"', r'\1A1:P47"', f.cabeca)
+
+    # validações: H = caixa com a lista FreqLista (aba Config)
+    def _dv(mt):
+        sq = re.search(r'sqref="([^"]*)"', mt.group(0)).group(1)
+        return "" if sq in ("H8:H47", "I8:I47", "M8:M47") else mt.group(0)
+    f.cauda = re.sub(r"<dataValidation\b.*?</dataValidation>", _dv, f.cauda, flags=re.S)
+    nova = ('<dataValidation type="list" allowBlank="1" showErrorMessage="1" errorTitle="Frequência" '
+            'error="Escolha uma frequência da lista. Para criar outra, use a aba Config (colunas X e Y)." '
+            'sqref="H8:H47"><formula1>FreqLista</formula1></dataValidation>')
+    if "</dataValidations>" in f.cauda:
+        f.cauda = f.cauda.replace("</dataValidations>", nova + "</dataValidations>", 1)
+        f.cauda = re.sub(r'(<dataValidations\b[^>]*\bcount=")\d+"',
+                         lambda mm: f'{mm.group(1)}{f.cauda.count("<dataValidation ")}"', f.cauda)
+    f.alterada = True
+
+
 # ---------------------------------------------------------------- fórmulas das abas de apoio
 def _faixa(aba, col):
     q = "'" + aba.replace("'", "''") + "'!"
@@ -21362,16 +21782,15 @@ def taxa_implicita(principal, parcela, n):
 
 
 def situacao_fixo(f, ano, hoje):
-    ini, fim = f.get("inicio"), f.get("fim")
-    out = Obj(meses=None, total=None, situacao="")
-    if f.get("valor") is None or not ini:
+    """Sem datas: o gasto vale enquanto estiver na lista. A frequência diz quantas vezes paga no ano."""
+    fr = freq_fixo(f)
+    out = Obj(meses=None, total=None, situacao="", freq=fr, mensal=None)
+    if f.get("valor") is None:
         return out
-    mi = ini.year * 12 + ini.month
-    mf = (fim.year * 12 + fim.month) if fim else 999999
-    out.meses = max(0, min(mf, ano * 12 + 12) - max(mi, ano * 12 + 1) + 1)
-    out.total = out.meses * f["valor"]
-    agora = hoje.year * 12 + hoje.month
-    out.situacao = "Encerrado" if mf < agora else ("A começar" if mi > agora else "Ativo")
+    out.meses = 12 / fr
+    out.total = round(f["valor"] * 12 / fr, 2)
+    out.mensal = round(f["valor"] / fr, 2)
+    out.situacao = "Ativo"
     return out
 
 
@@ -21390,6 +21809,7 @@ def calcular(plan, ano=None, pessoas=None, hoje=None, janela=None):
     """Tudo que os dashboards mostram, para um ano, um grupo de pessoas e (se pedida) uma janela."""
     hoje = hoje or dt.date.today()
     ano = ano or plan.ano_base
+    definir_mapa_freq(plan.cfg.get("freq"))
     pessoas = [p for p in (pessoas or plan.pessoas) if p in plan.lanc]
     ini, fim = dt.date(ano, 1, 1), dt.date(ano, 12, 31)
     todos = [r for p in pessoas for r in plan.lanc[p] if janela in (None, r.janela)]
@@ -21572,21 +21992,16 @@ def calcular(plan, ano=None, pessoas=None, hoje=None, janela=None):
         if f.get("pessoa") in pessoas or not f.get("pessoa"):
             fx.append(Obj(reg=f, **situacao_fixo(f, ano, hoje)))
     P.fixos = fx
-    k.fixos_mes = sum(x.reg["valor"] or 0 for x in fx if x.situacao == "Ativo")
+    k.fixos_mes = sum(x.mensal or 0 for x in fx if x.situacao == "Ativo")   # média por mês
     k.fixos_ano = sum(x.total or 0 for x in fx)
     k.fixos_ativos = sum(1 for x in fx if x.situacao == "Ativo")
     k.pct_fixos = k.fixos_ano / rec_ano if rec_ano else 0.0
     fm = []
     for m in range(1, 13):
-        mi = ano * 12 + m
-        por_p = {p: 0.0 for p in pessoas}
+        por_p = {p: 0.0 for p in pessoas}       # média por mês (sem datas, cada mês pesa igual)
         for x in fx:
-            f = x.reg
-            if f.get("valor") and f.get("inicio"):
-                a = f["inicio"].year * 12 + f["inicio"].month
-                b = (f["fim"].year * 12 + f["fim"].month) if f.get("fim") else 999999
-                if a <= mi <= b and f.get("pessoa") in por_p:
-                    por_p[f["pessoa"]] += f["valor"]
+            if x.mensal and x.reg.get("pessoa") in por_p:
+                por_p[x.reg["pessoa"]] += x.mensal
         fm.append(Obj(mes=m, nome=nomes[m - 1], por_pessoa=por_p, total=sum(por_p.values())))
     P.fixos_mes = fm
 
@@ -24603,7 +25018,7 @@ class DialogoDestino(Dialogo):
             nome = v.get()
             previa.rotulo.configure(text=f"{b.janela} {nome}")
             usados = len(self.plan_.da_janela(nome, b.janela))
-            lb.configure(text=f"já tem {usados} · cabem {LIMITE_LINHAS - usados} a mais")
+            lb.configure(text=f"já tem {usados} · sem limite (vai até o fim do Excel)")
 
     def validar(self):
         esc = {b: v.get() for b, v in self.escolhas.items()}
@@ -24963,7 +25378,7 @@ class FormFixo(Dialogo):
         self.rotulo(g, "Pessoa", 0)
         self.c_p, self.v_p = _combo(g, plan.pessoas, r.get("pessoa") or (plan.pessoas[0] if plan.pessoas else ""), 16)
         self.c_p.grid(row=0, column=1, sticky="we", pady=(6, 0))
-        self.rotulo(g, "Dia do mês", 0, 2)
+        self.rotulo(g, "Dia do pagamento", 0, 2)
         self.v_dia = tk.StringVar(value=str(r.get("dia") or ""))
         ttk.Entry(g, textvariable=self.v_dia, width=6).grid(row=0, column=3, sticky="w", pady=(6, 0))
         self.rotulo(g, "Descrição", 1)
@@ -24975,28 +25390,66 @@ class FormFixo(Dialogo):
         self.rotulo(g, "Conta / Pagamento", 2, 2)
         self.c_conta, self.v_conta = _combo(g, plan.listas("contas"), r.get("conta") or "", 16)
         self.c_conta.grid(row=2, column=3, sticky="we", pady=(6, 0))
-        self.rotulo(g, "Valor mensal (R$)", 3)
+
+        tk.Frame(g, bg=C_BORDA, height=1).grid(row=3, column=0, columnspan=4, sticky="we", pady=(12, 2))
+        self.rotulo(g, "Valor de cada pagamento (R$)", 4)
         self.v_val = tk.StringVar(value=moeda(r.get("valor"), False) if r.get("valor") else "")
-        ttk.Entry(g, textvariable=self.v_val, width=12).grid(row=3, column=1, sticky="w", pady=(6, 0))
-        self.rotulo(g, "Começou em", 4)
-        self.v_ini = tk.StringVar(value=fdata(r.get("inicio")))
-        ttk.Entry(g, textvariable=self.v_ini, width=12).grid(row=4, column=1, sticky="w", pady=(6, 0))
-        self.rotulo(g, "Terminou em (opcional)", 4, 2)
-        self.v_fim = tk.StringVar(value=fdata(r.get("fim")))
-        ttk.Entry(g, textvariable=self.v_fim, width=12).grid(row=4, column=3, sticky="w", pady=(6, 0))
+        ttk.Entry(g, textvariable=self.v_val, width=12).grid(row=4, column=1, sticky="w", pady=(6, 0))
+        self.freqs = list(plan.cfg.get("freq") or [[n, k] for k, n in FREQUENCIAS])
+        nomes = [n for n, _ in self.freqs]
+        atual = r.get("freq") if r.get("freq") in nomes else (nome_da_freq(self.freqs, 1) or nomes[0])
+        self.rotulo(g, "Frequência", 5)
+        self.c_freq, self.v_freq = _combo(g, nomes, atual, 24, mudou=self._mudou)
+        self.c_freq.grid(row=5, column=1, sticky="we", pady=(6, 0))
+        self.lb_meses = tk.Label(g, text="", bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P, anchor="w")
+        self.lb_meses.grid(row=5, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
+        tk.Label(g, text="Para criar outra frequência (ex.: “A cada 5 meses”), use a tela Config → Frequências.",
+                 bg=C_FUNDO, fg=C_TEXTO2, font=(Tema.fam, 8), anchor="w").grid(row=6, column=0, columnspan=4,
+                                                                               sticky="w", pady=(2, 0))
+        self.lb_resumo = tk.Label(g, text="", bg=C_FUNDO, fg=C_TEXTO, font=Tema.F_NEG, justify="left",
+                                  anchor="w", wraplength=500)
+        self.lb_resumo.grid(row=7, column=0, columnspan=4, sticky="we", pady=(12, 0))
         g.columnconfigure(1, weight=1)
         g.columnconfigure(3, weight=1)
+        self.v_val.trace_add("write", lambda *a: self._mudou())
+        self._mudou()
+
+    def _meses(self):
+        for nome, n in self.freqs:
+            if nome == self.v_freq.get():
+                return n
+        return None
+
+    def _mudou(self):
+        n = self._meses()
+        if not n:
+            self.lb_meses.configure(text="")
+            self.lb_resumo.configure(text="Escolha a frequência.", fg=C_VERMELHO)
+            return
+        quando = "todo mês" if n == 1 else f"a cada {n} meses"
+        self.lb_meses.configure(text=f"= pago {quando}")
+        v = para_numero(self.v_val.get())
+        if not v:
+            self.lb_resumo.configure(text="", fg=C_TEXTO)
+            return
+        vezes = 12 / n
+        vezes_txt = f"{vezes:.0f}" if float(vezes).is_integer() else f"{vezes:.1f}".replace(".", ",")
+        self.lb_resumo.configure(
+            text=f"{vezes_txt} pagamento(s) no ano  ·  Total no ano: {moeda(v * 12 / n)}  ·  "
+                 f"Por mês (média): {moeda(v / n)}", fg=C_TEXTO)
 
     def validar(self):
         v = para_numero(self.v_val.get())
-        ini = ler_data_usuario(self.v_ini.get()) if self.v_ini.get().strip() else None
-        if not self.v_desc.get().strip() or not v or not ini:
-            raise ValueError("Preencha descrição, valor mensal e quando começou.")
+        if not self.v_desc.get().strip() or not v:
+            raise ValueError("Preencha a descrição e o valor de cada pagamento.")
+        if not self._meses():
+            raise ValueError("Escolha a frequência do pagamento.")
         dia = para_numero(self.v_dia.get())
+        if dia and not 1 <= dia <= 31:
+            raise ValueError("O dia do pagamento vai de 1 a 31.")
         return {"pessoa": self.v_p.get(), "desc": self.v_desc.get().strip(), "cat": self.v_cat.get(),
                 "conta": self.v_conta.get(), "dia": int(dia) if dia else None, "valor": round(v, 2),
-                "inicio": ini.replace(day=1), "fim": (ler_data_usuario(self.v_fim.get()).replace(day=1)
-                                                      if self.v_fim.get().strip() else None)}
+                "freq": self.v_freq.get()}
 
 
 class TelaFixos(Tela):
@@ -25013,40 +25466,99 @@ class TelaFixos(Tela):
         ttk.Button(topo, text="💡 Sugerir pelo histórico", command=self.sugerir).pack(side="left", padx=(8, 0))
         self.lb = tk.Label(topo, text="", bg=C_FUNDO, fg=C_TEXTO2, font=Tema.F_P)
         self.lb.pack(side="right")
-        self.tb = Tabela(self, [("pessoa", "Pessoa", 100, "w"), ("desc", "Descrição", 280, "w"),
-                                ("cat", "Categoria", 170, "w"), ("conta", "Conta", 120, "w"),
-                                ("dia", "Dia", 44, "center"), ("valor", "Valor mensal", 100, "e"),
-                                ("ini", "Começou", 84, "center"), ("fim", "Terminou", 84, "center"),
-                                ("ano", "No ano", 95, "e"), ("sit", "Situação", 95, "center")], altura=12)
-        self.tb.pack(fill="both", expand=True, padx=16)
-        self.tb.tv.tag_configure("off", foreground="#9AA8B5")
+
+        meio = tk.Frame(self, bg=C_FUNDO)
+        meio.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        # resumo ao lado da lista
+        lado = Cartao(meio, "Resumo dos gastos fixos")
+        lado.pack(side="right", fill="y", padx=(12, 0))
+        self.lado = lado.corpo()
+        self.tb = Tabela(meio, [("pessoa", "Pessoa", 90, "w"), ("desc", "Descrição", 220, "w"),
+                                ("cat", "Categoria", 150, "w"), ("conta", "Conta", 100, "w"),
+                                ("dia", "Dia", 40, "center"), ("valor", "Valor", 95, "e"),
+                                ("freq", "Frequência", 130, "center"), ("mes", "Por mês", 90, "e"),
+                                ("ano", "Total no ano", 100, "e")], altura=16)
+        self.tb.pack(side="left", fill="both", expand=True)
         self.tb.tv.bind("<Double-1>", lambda e: self.editar())
-        cart = Cartao(self, "Gasto fixo em cada mês do ano")
-        cart.pack(fill="x", padx=16, pady=(10, 14))
-        self.g = Grafico(cart.corpo(), altura=190)
-        self.g.pack(fill="x")
+        self.lb_vazio = tk.Label(self.tb, text="Nenhum gasto fixo cadastrado ainda.  Clique em “➕ Novo gasto fixo”: "
+                                 "você escolhe se paga todo mês, a cada 2, 3 ou 6 meses, uma vez por ano, ou "
+                                 "digita quantos meses quiser.", bg=C_AMARELO, fg=C_TEXTO, font=Tema.F_P,
+                                 anchor="w", justify="left", wraplength=560, padx=10, pady=6)
+
+    def _linha(self, pai, rot, mes, ano, forte=False, cor=None):
+        fonte = Tema.F_NEG if forte else Tema.F_P
+        f = tk.Frame(pai, bg=C_PAINEL)
+        f.pack(fill="x", pady=1)
+        if cor:
+            tk.Frame(f, bg=cor, width=8, height=8).pack(side="left", padx=(0, 6))
+        tk.Label(f, text=rot, bg=C_PAINEL, fg=C_TEXTO, font=fonte, anchor="w", width=16).pack(side="left")
+        tk.Label(f, text=mes, bg=C_PAINEL, fg=C_TEXTO, font=fonte, anchor="e", width=12).pack(side="left")
+        tk.Label(f, text=ano, bg=C_PAINEL, fg=C_TEXTO, font=fonte, anchor="e", width=13).pack(side="left")
+
+    def _titulo(self, pai, txt):
+        f = tk.Frame(pai, bg=C_PAINEL)
+        f.pack(fill="x", pady=(12, 2))
+        tk.Label(f, text=txt, bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, anchor="w", width=16).pack(side="left")
+        tk.Label(f, text="Por mês", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, anchor="e", width=12).pack(side="left")
+        tk.Label(f, text="Por ano", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P, anchor="e", width=13).pack(side="left")
+        tk.Frame(pai, bg=C_BORDA, height=1).pack(fill="x", pady=(0, 2))
 
     def atualizar(self):
         P = self.P
         self.tb.limpar()
         for x in P.fixos:
             r = x.reg
+            fr = x.freq or 1
+            quando = f"{r.get('freq') or 'Mensal'}  ({'1 mês' if fr == 1 else f'{fr} meses'})"
             self.tb.inserir((r.get("pessoa"), r.get("desc"), r.get("cat"), r.get("conta"), r.get("dia") or "",
-                             moeda(r.get("valor")), r["inicio"].strftime("%m/%Y") if r.get("inicio") else "",
-                             r["fim"].strftime("%m/%Y") if r.get("fim") else "", moeda(x.total), x.situacao),
-                            dado=r, tags=() if x.situacao == "Ativo" else ("off",))
+                             moeda(r.get("valor")), quando, moeda(x.mensal), moeda(x.total)), dado=r)
+        if P.fixos:
+            self.lb_vazio.place_forget()
+        else:
+            self.lb_vazio.place(relx=0.5, y=40, anchor="n", relwidth=0.92)
         k = P.k
-        self.lb.configure(text=f"{k.fixos_ativos} ativos  ·  {moeda(k.fixos_mes)}/mês  ·  {moeda(k.fixos_ano)} no ano"
-                               f"  ·  {pct(k.pct_fixos)} da renda")
-        series = [(p, [fm.por_pessoa.get(p, 0) for fm in P.fixos_mes], cor_pessoa(self.plan, p)) for p in P.pessoas]
-        self.g.barras(P.nomes_meses, series, empilhado=True)
+        self.lb.configure(text=f"{len(P.fixos)} gasto(s) fixo(s)  ·  {pct(k.pct_fixos)} da renda do ano")
+
+        # resumo ao lado
+        for w in self.lado.winfo_children():
+            w.destroy()
+        tot_m = sum(x.mensal or 0 for x in P.fixos)
+        tot_a = sum(x.total or 0 for x in P.fixos)
+        self._titulo(self.lado, "Total geral")
+        self._linha(self.lado, "Todos", moeda(tot_m), moeda(tot_a), forte=True)
+        if len(P.pessoas) > 1:
+            self._titulo(self.lado, "Por pessoa")
+            for p in P.pessoas:
+                m = sum(x.mensal or 0 for x in P.fixos if x.reg.get("pessoa") == p)
+                a = sum(x.total or 0 for x in P.fixos if x.reg.get("pessoa") == p)
+                self._linha(self.lado, p, moeda(m), moeda(a), cor=cor_pessoa(self.plan, p))
+        grupos = collections.OrderedDict()
+        for x in sorted(P.fixos, key=lambda x: (x.freq or 1, x.reg.get("freq") or "")):
+            nome = x.reg.get("freq") or "Mensal"
+            g = grupos.setdefault(nome, [0.0, 0.0, 0])
+            g[0] += x.mensal or 0
+            g[1] += x.total or 0
+            g[2] += 1
+        if grupos:
+            self._titulo(self.lado, "Por frequência")
+            for nome, (m, a, n) in grupos.items():
+                self._linha(self.lado, f"{nome} ({n})", moeda(m), moeda(a))
+        cats = collections.defaultdict(lambda: [0.0, 0.0])
+        for x in P.fixos:
+            c = _sem_prefixo(x.reg.get("cat") or "") or "Sem categoria"
+            cats[c][0] += x.mensal or 0
+            cats[c][1] += x.total or 0
+        if cats:
+            self._titulo(self.lado, "Por categoria")
+            for c, (m, a) in sorted(cats.items(), key=lambda t: -t[1][1])[:10]:
+                self._linha(self.lado, c[:18], moeda(m), moeda(a))
 
     def novo(self, valores=None):
         d = FormFixo(self, self.plan, valores)
         self.wait_window(d)
         if d.resultado:
-            if len(self.plan.fixos) >= FIXO_LIN1 - FIXO_LIN0 + 1:
-                erro("A aba Gastos Fixos está cheia (40 linhas).")
+            if len(self.plan.fixos) >= FIXO_MAX - FIXO_LIN0 + 1:
+                erro("A aba Gastos Fixos chegou ao limite de linhas do Excel.")
                 return
             self.plan.empilhar("novo gasto fixo")
             d.resultado["_lin"] = None
@@ -25098,10 +25610,12 @@ class TelaFixos(Tela):
                          "Cadastrar como gastos fixos?"):
             return
         self.plan.empilhar("gastos fixos sugeridos")
-        vagas = FIXO_LIN1 - FIXO_LIN0 + 1 - len(self.plan.fixos)
+        vagas = FIXO_MAX - FIXO_LIN0 + 1 - len(self.plan.fixos)
         for s in sug[:vagas]:
-            s["_lin"] = None
-            self.plan.fixos.append(s)
+            novo = {k: s.get(k) for k in CHAVES_FIXO}
+            novo["freq"] = nome_da_freq(self.plan.cfg.get("freq"), 1) or "Mensal"
+            novo["_lin"] = None
+            self.plan.fixos.append(novo)
         self.plan.marcar()
         self.app.mudou(recalcular=True)
 
@@ -25164,6 +25678,8 @@ def sugerir_fixos(plan, minimo=3, variacao_max=0.40, por_mes_max=1.4):
             fim = dt.date(ult.data.year, ult.data.month, calendar.monthrange(ult.data.year, ult.data.month)[1]) \
                 if atraso > 4 else None
             desc = re.sub(r"^[•*\s]*\d{4}\s+", "", ult.desc).strip() or ult.desc
+            if fim:
+                continue          # parou de aparecer: não é mais gasto fixo
             sug.append({"pessoa": pessoa, "desc": desc, "cat": cats.most_common(1)[0][0] if cats else "",
                         "conta": contas.most_common(1)[0][0] if contas else "",
                         "dia": dias.most_common(1)[0][0], "valor": round(media, 2),
@@ -25515,8 +26031,152 @@ class TelaConfig(Tela):
             ttk.Button(b, text="🗑 Excluir", width=10, style="Perigo.TButton",
                        command=lambda k=chave: self.excluir(k)).pack(side="left", padx=(6, 0))
             self.listas[chave] = lb
+        # 6) frequências dos gastos fixos (nome + meses) — colunas X e Y da aba Config
+        i = len(self.LISTAS)
+        cart = Cartao(grade, "Frequências (gastos fixos)")
+        cart.grid(row=i // 3, column=i % 3, sticky="nsew", pady=(0, 10))
+        cf = cart.corpo()
+        self.lb_freq_cont = tk.Label(cf, text="", bg=C_PAINEL, fg=C_TEXTO2, font=(Tema.fam, 8), anchor="w",
+                                     justify="left")
+        self.lb_freq_cont.pack(fill="x", pady=(0, 4))
+        add = tk.Frame(cf, bg=C_PAINEL)
+        add.pack(fill="x", pady=(0, 6))
+        self.ent_freq = ttk.Entry(add, font=Tema.F_P, width=14)
+        self.ent_freq.pack(side="left", fill="x", expand=True)
+        tk.Label(add, text="a cada", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P).pack(side="left", padx=(6, 3))
+        self.v_freq_n = tk.StringVar(value="1")
+        ttk.Spinbox(add, from_=1, to=120, width=4, textvariable=self.v_freq_n).pack(side="left")
+        tk.Label(add, text="mês(es)", bg=C_PAINEL, fg=C_TEXTO2, font=Tema.F_P).pack(side="left", padx=(3, 0))
+        ttk.Button(add, text="➕ Adicionar", style="Chave.TButton", command=self.criar_freq).pack(side="left",
+                                                                                                padx=(6, 0))
+        self.ent_freq.bind("<Return>", lambda e: self.criar_freq())
+        caixa = tk.Frame(cf, bg=C_PAINEL)
+        caixa.pack(fill="both", expand=True)
+        self.lb_freq = tk.Listbox(caixa, height=12, bd=0, highlightthickness=1, highlightbackground=C_BORDA,
+                                  font=Tema.F_P, activestyle="none", exportselection=False)
+        barra = ttk.Scrollbar(caixa, orient="vertical", command=self.lb_freq.yview)
+        self.lb_freq.configure(yscrollcommand=barra.set)
+        barra.pack(side="right", fill="y")
+        self.lb_freq.pack(side="left", fill="both", expand=True)
+        self.lb_freq.bind("<Delete>", lambda e: self.excluir_freq())
+        self.lb_freq.bind("<Double-Button-1>", lambda e: self.editar_freq())
+        for w in (self.lb_freq, barra):
+            w.bind("<MouseWheel>", lambda e: self._rodar_lista(self.lb_freq, e))
+            w.bind("<Button-4>", lambda e: self._rodar_lista(self.lb_freq, e))
+            w.bind("<Button-5>", lambda e: self._rodar_lista(self.lb_freq, e))
+        b = tk.Frame(cf, bg=C_PAINEL)
+        b.pack(fill="x", pady=(6, 0))
+        ttk.Button(b, text="Editar…", width=10, command=self.editar_freq).pack(side="left")
+        ttk.Button(b, text="🗑 Excluir", width=10, style="Perigo.TButton",
+                   command=self.excluir_freq).pack(side="left", padx=(6, 0))
         for j in range(3):
             grade.columnconfigure(j, weight=1, uniform="cfg")
+
+    # ---- frequências dos gastos fixos
+    def _freqs(self):
+        return self.plan.cfg.setdefault("freq", [[n, k] for k, n in FREQUENCIAS])
+
+    def _freq_sel(self):
+        s = self.lb_freq.curselection()
+        if not s:
+            aviso("Clique primeiro numa frequência da lista.")
+            return None
+        return self._freqs()[s[0]]
+
+    def _ler_meses(self, txt):
+        try:
+            n = int(float(str(txt).strip().replace(",", ".")))
+        except ValueError:
+            n = 0
+        if not 1 <= n <= 120:
+            erro("De quantos em quantos meses: um número de 1 a 120 (1 = todo mês, 12 = uma vez por ano).")
+            return None
+        return n
+
+    def criar_freq(self):
+        lista = self._freqs()
+        if len(lista) >= FREQ_VAGAS:
+            erro(f"A lista de frequências já usa as {FREQ_VAGAS} linhas da aba Config.")
+            return
+        nome = re.sub(r"\s+", " ", self.ent_freq.get()).strip()
+        if not nome:
+            self.ent_freq.focus_set()
+            aviso("Escreva o nome da frequência (ex.: “A cada 5 meses”, “Anuidade”) no campo ao lado.")
+            return
+        if any(x[0].casefold() == nome.casefold() for x in lista):
+            erro(f"“{nome}” já existe na lista.")
+            return
+        n = self._ler_meses(self.v_freq_n.get())
+        if not n:
+            return
+        self.plan.empilhar(f"adicionar frequência “{nome}”")
+        lista.append([nome, n])
+        definir_mapa_freq(lista)
+        self.plan.marcar()
+        self.ent_freq.delete(0, "end")
+        self.v_freq_n.set("1")
+        self.app.mudou(recalcular=True)
+        self._gravar_agora(f"A frequência “{nome}” foi adicionada")
+
+    def editar_freq(self):
+        item = self._freq_sel()
+        if not item:
+            return
+        velho, n_velho = item
+        nome = simpledialog.askstring("Editar frequência", "Nome da frequência:", parent=self, initialvalue=velho)
+        if nome is None:
+            return
+        nome = re.sub(r"\s+", " ", nome).strip() or velho
+        if any(x[0].casefold() == nome.casefold() for x in self._freqs() if x is not item):
+            erro("Já existe uma frequência com esse nome.")
+            return
+        meses = simpledialog.askstring("Editar frequência", f"“{nome}” é paga de quantos em quantos meses?",
+                                       parent=self, initialvalue=str(n_velho))
+        if meses is None:
+            return
+        n = self._ler_meses(meses)
+        if not n or (nome == velho and n == n_velho):
+            return
+        self.plan.empilhar(f"editar frequência “{velho}”")
+        item[0], item[1] = nome, n
+        for x in self.plan.fixos:
+            if x.get("freq") == velho:
+                x["freq"] = nome
+        definir_mapa_freq(self._freqs())
+        self.plan.marcar()
+        self.app.mudou(recalcular=True)
+        self._gravar_agora(f"A frequência “{velho}” foi alterada")
+
+    def excluir_freq(self):
+        item = self._freq_sel()
+        if not item:
+            return
+        nome = item[0]
+        lista = self._freqs()
+        usos = sum(1 for x in self.plan.fixos if x.get("freq") == nome)
+        substituto = None
+        if usos:
+            outros = [x[0] for x in lista if x is not item]
+            if not outros:
+                erro(f"“{nome}” é a única frequência e está em uso. Crie outra antes de excluir.")
+                return
+            d = DialogoSubstituto(self, nome, usos, outros)
+            self.wait_window(d)
+            if not d.resultado:
+                return
+            substituto = d.resultado
+        elif not confirmar(f"Excluir a frequência “{nome}”?"):
+            return
+        self.plan.empilhar(f"excluir frequência “{nome}”")
+        if substituto:
+            for x in self.plan.fixos:
+                if x.get("freq") == nome:
+                    x["freq"] = substituto
+        lista.remove(item)
+        definir_mapa_freq(lista)
+        self.plan.marcar()
+        self.app.mudou(recalcular=True)
+        self._gravar_agora(f"A frequência “{nome}” foi excluída")
 
     @staticmethod
     def _rodar_lista(lb, e):
@@ -25546,6 +26206,15 @@ class TelaConfig(Tela):
             else:
                 lb.yview_moveto(topo)
         self._focar = None
+        topo = self.lb_freq.yview()[0]
+        self.lb_freq.delete(0, "end")
+        lista = self._freqs()
+        for nome, n in lista:
+            self.lb_freq.insert("end", f"  {nome}   —   {'todo mês' if n == 1 else f'a cada {n} meses'}")
+        self.lb_freq.yview_moveto(topo)
+        self.lb_freq_cont.configure(
+            text=f"{len(lista)} de {FREQ_VAGAS} linhas em uso · aparecem na caixa “Frequência” dos gastos fixos",
+            fg=C_VERMELHO if len(lista) >= FREQ_VAGAS else C_TEXTO2)
         self.lb_arquivo.configure(text=f"Planilha: {self.plan.caminho}\nBackups: {self.app.pasta_auto}")
 
     # ---- listas comuns
